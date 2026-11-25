@@ -113,6 +113,13 @@ tests/test_basic.py::test_conversion_is_rejected PASSED
 ============================= 18 passed in 13.37s ==============================
 ```
 
+Benchmarks
+----------
+
+[benchmarks/README.md](./benchmarks/README.md) has the SpMSpV benchmarks, which
+compare the SpMSpV kernels in `src/cuda/kernels/spmspv` to cuSPARSE, GraphBLAST
+and Li et al.
+
 License
 -------
 
