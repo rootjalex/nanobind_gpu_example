@@ -1,0 +1,9 @@
+[submodule "third_party/graphblast"]
+	path = third_party/graphblast
+	url = https://github.com/gunrock/graphblast.git
+[submodule "third_party/spmspv-adaptive"]
+	path = third_party/spmspv-adaptive
+	url = https://github.com/hpc-research-2020/spmspv-adaptive.git
+[submodule "third_party/moderngpu"]
+	path = third_party/moderngpu
+	url = https://github.com/ctcyang/moderngpu.git
