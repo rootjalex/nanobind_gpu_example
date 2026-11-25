@@ -71,14 +71,13 @@ def load(path: pathlib.Path) -> dict[str, np.ndarray]:
     table = np.genfromtxt(path, delimiter=",", names=True, dtype=None, encoding="utf-8")
     data = {name: table[name] for name in table.dtype.names}
     # ESC sorts on the bits needed for m rows unless stated otherwise
-    data["esc_full"] = data.pop("esc_ms")
-    data["esc"] = data.pop("esc_min_bits_ms")
-    for name in ("dense", "hash", "cusparse"):
-        data[name] = data.pop(f"{name}_ms")
-    # Only present if the benchmark ran with these baselines
-    for name in ["graphblast", *LAY]:
-        if f"{name}_ms" in data:
-            data[name] = data.pop(f"{name}_ms").astype(float)
+    columns = {"esc_full": "esc_ms", "esc": "esc_min_bits_ms"}
+    columns.update({name: f"{name}_ms" for name in ("dense", "hash", "cusparse")})
+    columns.update({name: f"{name}_ms" for name in ["graphblast", *LAY]})
+    # Only the systems that the benchmark ran
+    for name, column in columns.items():
+        if column in data:
+            data[name] = data.pop(column).astype(float)
     if "kind" in data:
         data["class"] = np.array([matrix_class(kind) for kind in data["kind"]])
     ours = np.stack([data["dense"], data["esc"], data["hash"]])
@@ -325,6 +324,54 @@ def bars(data, series: list[str], reference: str, stem: pathlib.Path, labels=LAB
         print(f"wrote {path}.pdf, .png and .txt")
 
 
+def scaling(data, series: list[str], stem: pathlib.Path, labels=LABELS):
+    """Runtime against the number of rows, for benchmark runs with --scaling.
+
+    One plot and summary file per kind of matrix and number of partial
+    products, named <stem>_<rows>_products<products>.
+    """
+    for kind in np.unique(data["kind"]):
+        for vector in np.unique(data["vector"]):
+            rows = (data["kind"] == kind) & (data["vector"] == vector)
+            rows = np.flatnonzero(rows)[np.argsort(data["m"][rows])]
+            m = data["m"][rows]
+
+            fig, ax = plt.subplots(figsize=(5.5, 3.0))
+            for name in series:
+                ax.plot(
+                    m,
+                    data[name][rows],
+                    marker="o",
+                    markersize=3,
+                    linewidth=1.2,
+                    color=COLORS[name],
+                    label=labels[name],
+                )
+            ax.set_xscale("log", base=2)
+            ax.set_yscale("log")
+            label_log_axis(ax.yaxis, *ax.get_ylim())
+            ax.set_xlabel("Rows")
+            ax.set_ylabel("Runtime (ms)")
+            ax.grid(True, color="#DDDDDD", linewidth=0.6)
+            ax.set_axisbelow(True)
+            ax.legend(loc="upper left", fontsize=8, framealpha=1)
+            fig.tight_layout()
+            path = f"{stem}_{kind.split()[0]}_products{vector.split()[1]}"
+            for suffix in (".pdf", ".png"):
+                fig.savefig(f"{path}{suffix}", dpi=200)
+            plt.close(fig)
+
+            lines = [
+                f"{'rows':<12}{'nnz(z)':>10}"
+                + "".join(f"{labels[n]:>14}" for n in series)
+            ]
+            for row in rows:
+                cells = "".join(f"{data[name][row]:>14.3f}" for name in series)
+                lines.append(f"{data['m'][row]:<12}{data['z_nnz'][row]:>10}{cells}")
+            pathlib.Path(f"{path}.txt").write_text("\n".join(lines) + "\n")
+            print(f"wrote {path}.pdf, .png and .txt")
+
+
 def main():
     parser = argparse.ArgumentParser(description="Plot benchmarks/spmspv.py results")
     parser.add_argument("csv", type=pathlib.Path)
@@ -335,6 +382,11 @@ def main():
         help="one bar plot of every implementation per matrix, for a few matrices",
     )
     parser.add_argument(
+        "--scaling",
+        action="store_true",
+        help="runtime against the number of rows, for a benchmark run with --scaling",
+    )
+    parser.add_argument(
         "--reference",
         default="dense",
         help="the series that the speedups of --bars are over",
@@ -342,6 +394,9 @@ def main():
     args = parser.parse_args()
     args.out.mkdir(parents=True, exist_ok=True)
     data = load(args.csv)
+    if args.scaling:
+        scaling(data, ["dense", "esc", "hash"], args.out / "spmspv_rows")
+        return
 
     if args.bars:
         series = ["dense", "esc", "hash", "cusparse", "graphblast"]

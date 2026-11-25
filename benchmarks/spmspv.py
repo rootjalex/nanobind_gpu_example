@@ -22,8 +22,33 @@ BASELINE_VECTOR_S = 10
 # and is run again at most this many times per matrix
 BASELINE_RESTARTS = 5
 
-# Our variants, timed by benchmarks/harness/ours
-VARIANTS = ["dense", "esc", "esc_min_bits", "hash", "cusparse"]
+# Every system is an executable of benchmarks/harness, run with these options.
+# The first five are our variants, the others are GraphBLAST and the kernels
+# of Li et al.
+SYSTEMS = {
+    "dense": "ours_spmspv --variant dense",
+    "esc": "ours_spmspv --variant esc",
+    "esc_min_bits": "ours_spmspv --variant esc_min_bits",
+    "hash": "ours_spmspv --variant hash",
+    "cusparse": "ours_spmspv --variant cusparse",
+    "graphblast": "grb_spmspv",
+    "lay_atomic_merge": "lay_spmspv --kernel atomic-merge",
+    "lay_atomic_naive": "lay_spmspv --kernel atomic-naive",
+    "lay_sort_merge": "lay_spmspv --kernel sort-merge",
+    "lay_sort_naive": "lay_spmspv --kernel sort-naive",
+}
+# Where `cmake -S benchmarks/harness -B build/harness` puts the executables
+HARNESS = pathlib.Path(__file__).resolve().parent.parent / "build" / "harness"
+
+# The scaling experiment: random matrices with a growing number of rows m, and
+# vectors with a fixed number of partial products. The rows of the nonzeros
+# are either any of the m rows, or only SCALING_ACTIVE_ROWS of them, which
+# gives many products per nonzero of z.
+SCALING_N = 2**20
+SCALING_DEGREE = 16
+SCALING_M = [2**k for k in range(12, 31, 2)]
+SCALING_PRODUCTS = [10**4, 10**6, 10**7]
+SCALING_ACTIVE_ROWS = 2**14
 
 # Used when --matrices is not given
 SUITESPARSE_MATRICES = [
@@ -36,8 +61,11 @@ SUITESPARSE_MATRICES = [
 ]
 
 
-def random_csc(m: int, n: int, degree: int, skewed: bool, seed: int):
-    """Random m x n CSC matrix on the GPU with n * degree nonzeros on average."""
+def random_csc(m: int, n: int, degree: int, skewed: bool, seed: int, active_rows=None):
+    """Random m x n CSC matrix on the GPU with n * degree nonzeros on average.
+
+    With active_rows, the nonzeros are only in that many random rows.
+    """
     g = torch.Generator(device="cuda").manual_seed(seed)
     if skewed:
         # Power law column lengths
@@ -52,6 +80,9 @@ def random_csc(m: int, n: int, degree: int, skewed: bool, seed: int):
     # Sort the rows of each column
     cols = torch.repeat_interleave(torch.arange(n, device="cuda"), lengths)
     rows = torch.randint(0, m, (nnz,), generator=g, device="cuda")
+    if active_rows is not None:
+        active = torch.randint(0, m, (active_rows,), generator=g, device="cuda")
+        rows = active[rows % active_rows]
     crd = (cols * m + rows).sort().values % m
     val = torch.rand(nnz, generator=g, device="cuda") + 0.5
     return pos.int(), crd.int(), val
@@ -152,6 +183,14 @@ def input_vectors(A, m: int, n: int, all_levels: bool) -> dict:
             n, max(1, int(n * density)), seed=1
         )
     return vectors
+
+
+def scaling_vectors(n: int) -> dict:
+    """Uniform vectors with a fixed number of partial products, by label."""
+    return {
+        f"products {products}": uniform_vector(n, products // SCALING_DEGREE, seed=1)
+        for products in SCALING_PRODUCTS
+    }
 
 
 def reference_cases(A, m: int, vectors) -> list:
@@ -318,38 +357,38 @@ def main():
         type=int,
         help="use every SuiteSparse matrix with at least this many nonzeros",
     )
+    parser.add_argument(
+        "--scaling",
+        action="store_true",
+        help="random matrices with a growing number of rows, and vectors with "
+        "a fixed number of partial products",
+    )
     parser.add_argument("--csv", type=pathlib.Path, help="also write the rows here")
     parser.add_argument(
-        "--ours",
-        metavar="EXE",
-        help="time our variants with this executable (see benchmarks/harness/ours)",
+        "--harness",
+        type=pathlib.Path,
+        default=HARNESS,
+        help="directory with the executables of benchmarks/harness "
+        "(default: build/harness)",
     )
     parser.add_argument(
-        "--variants",
-        default=",".join(VARIANTS),
-        help="comma separated variants of ours to time",
+        "--systems",
+        default=",".join(SYSTEMS),
+        help="comma separated systems to time",
     )
     parser.add_argument(
         "--all-bfs-levels",
         action="store_true",
         help="time every level of the BFS, and add a row with the totals",
     )
-    parser.add_argument(
-        "--baseline",
-        action="append",
-        default=[],
-        metavar="NAME=COMMAND",
-        help="also time a baseline executable, e.g. graphblast=<dir>/grb_spmspv "
-        'or lay_sort_merge="<dir>/lay_spmspv --kernel sort-merge" '
-        "(see benchmarks/harness)",
-    )
     args = parser.parse_args()
     # Every system is an executable, timed by benchmarks/harness/harness.h
     systems = {}
-    if args.ours is not None:
-        for name in args.variants.split(","):
-            systems[name] = f"{shlex.quote(args.ours)} --variant {name}"
-    systems.update(baseline.split("=", 1) for baseline in args.baseline)
+    for name in args.systems.split(","):
+        exe, *options = SYSTEMS[name].split()
+        if not (args.harness / exe).exists():
+            parser.error(f"{args.harness / exe} is missing, see benchmarks/README.md")
+        systems[name] = shlex.join([str(args.harness / exe), *options])
 
     with contextlib.ExitStack() as stack:
         writer = None
@@ -370,7 +409,10 @@ def main():
                 f"\n{name}: {m} x {n}, nnz {nnz}, "
                 f"column length mean {lengths.mean():.1f} max {int(lengths.max())}"
             )
-            vectors = input_vectors(A, m, n, args.all_bfs_levels)
+            if args.scaling:
+                vectors = scaling_vectors(n)
+            else:
+                vectors = input_vectors(A, m, n, args.all_bfs_levels)
             cases = reference_cases(A, m, vectors.values())
             rows = []
             for (label, (x_crd, _)), (_, _, z_crd, _) in zip(vectors.items(), cases):
@@ -399,7 +441,7 @@ def main():
                     if failed > 0:
                         print(f"{'':>14} {system}: failed on {failed} of {len(times)}")
 
-            if args.all_bfs_levels and m == n:
+            if args.all_bfs_levels and m == n and not args.scaling:
                 rows.append(bfs_total(rows))
 
             header = ["vector", "nnz(x)", "products", "nnz(z)", *systems]
@@ -419,6 +461,21 @@ def main():
 
 def matrices(args):
     """Yields (name, kind, load) per matrix, where load() returns (A, m, n)."""
+    if args.scaling:
+        n = SCALING_N
+        for active_rows in (None, SCALING_ACTIVE_ROWS):
+            kind = "all rows" if active_rows is None else f"{active_rows} rows"
+            for m in SCALING_M:
+                if active_rows is not None and m < active_rows:
+                    continue
+
+                def load(m=m, active_rows=active_rows):
+                    A = random_csc(m, n, SCALING_DEGREE, False, 0, active_rows)
+                    return A, m, n
+
+                yield f"random {m} x {n}", kind, load
+        return
+
     if args.suitesparse is None:
         m = n = 2**22
         for skewed in (False, True):
