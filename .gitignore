@@ -10,3 +10,4 @@ metal-cpp/
 .venv/
 uv.lock
 
+benchmarks/results/
