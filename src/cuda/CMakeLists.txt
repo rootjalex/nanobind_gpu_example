@@ -21,6 +21,7 @@ target_sources(
     kernels/utils.cu
     kernels/utils.h
     kernels/spgemm/common.h
+    kernels/spgemm/cusparse.cpp
     kernels/spgemm/esc.cu
     kernels/spgemm/spgemm.h
     kernels/spmspv/common.h

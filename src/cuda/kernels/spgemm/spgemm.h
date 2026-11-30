@@ -26,3 +26,6 @@ struct CSRMatrixOut {
 
 // Expand, sort the columns of each row, compress
 CSRMatrixOut spgemm_esc(const CSRMatrix& A, const CSRMatrix& B);
+
+// cuSPARSE's SpGEMM, as a baseline
+CSRMatrixOut spgemm_cusparse(const CSRMatrix& A, const CSRMatrix& B);

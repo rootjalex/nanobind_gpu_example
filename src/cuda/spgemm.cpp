@@ -31,22 +31,24 @@ CSRMatrix make_csr(const std::string& name, const GPUVector<int32_t>& pos,
     return {pos.data(), crd.data(), val.data(), m, n, nnz};
 }
 
-}  // namespace
-
-void bind_spgemm(nb::module_& m) {
+// Binds a variant with the signature (A, B) -> C
+void bind_variant(nb::module_& m, const char* name,
+                  CSRMatrixOut (*variant)(const CSRMatrix&,
+                                          const CSRMatrix&)) {
     m.def(
-        "spgemm_esc",
-        [](const GPUVector<int32_t>& A_pos, const GPUVector<int32_t>& A_crd,
-           const GPUVector<float>& A_val, const GPUVector<int32_t>& B_pos,
-           const GPUVector<int32_t>& B_crd, const GPUVector<float>& B_val,
-           int32_t n) {
+        name,
+        [variant](
+            const GPUVector<int32_t>& A_pos, const GPUVector<int32_t>& A_crd,
+            const GPUVector<float>& A_val, const GPUVector<int32_t>& B_pos,
+            const GPUVector<int32_t>& B_crd, const GPUVector<float>& B_val,
+            int32_t n) {
             if (n < 0) {
                 throw std::invalid_argument("n is negative");
             }
             const CSRMatrix B = make_csr("B", B_pos, B_crd, B_val, n);
             // A has one column per row of B
             const CSRMatrix A = make_csr("A", A_pos, A_crd, A_val, B.m);
-            const CSRMatrixOut C = spgemm_esc(A, B);
+            const CSRMatrixOut C = variant(A, B);
             return CSRResult{make_gpu_vector(C.pos, A.m + 1),
                              make_gpu_vector(C.crd, C.nnz),
                              make_gpu_vector(C.val, C.nnz)};
@@ -56,4 +58,11 @@ void bind_spgemm(nb::module_& m) {
         "n"_a,
         "Returns (C_pos, C_crd, C_val) for C = A B, with A and B (n columns) "
         "in CSR");
+}
+
+}  // namespace
+
+void bind_spgemm(nb::module_& m) {
+    bind_variant(m, "spgemm_esc", spgemm_esc);
+    bind_variant(m, "spgemm_cusparse", spgemm_cusparse);
 }

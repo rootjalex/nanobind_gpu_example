@@ -6,6 +6,7 @@ import torch
 
 IMPLS = {
     "esc": nanobind_gpu_example.spgemm_esc,
+    "cusparse": nanobind_gpu_example.spgemm_cusparse,
 }
 
 
