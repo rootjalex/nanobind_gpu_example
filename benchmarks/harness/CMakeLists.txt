@@ -1,12 +1,13 @@
-# Builds the SpMSpV benchmark executable of every system:
+# Builds the benchmark executables of every system:
 #
 #   cmake -S benchmarks/harness -B build/harness
 #   cmake --build build/harness -j
 #
-# The executables are build/harness/ours_spmspv, grb_spmspv and lay_spmspv.
+# SpMSpV: build/harness/ours_spmspv, grb_spmspv and lay_spmspv.
+# SpGEMM: build/harness/ours_spgemm and nacho_spgemm.
 # The other systems are submodules in third_party, and are built unmodified.
 cmake_minimum_required(VERSION 4.0)
-project(spmspv_harness LANGUAGES CXX CUDA)
+project(harness LANGUAGES CXX CUDA)
 
 if (NOT CMAKE_BUILD_TYPE)
     set(CMAKE_BUILD_TYPE Release)
@@ -18,7 +19,8 @@ set(CMAKE_CUDA_ARCHITECTURES native)
 
 set(REPO ${CMAKE_CURRENT_SOURCE_DIR}/../..)
 set(THIRD_PARTY ${REPO}/third_party)
-if (NOT EXISTS ${THIRD_PARTY}/graphblast/ext/moderngpu/include)
+if (NOT EXISTS ${THIRD_PARTY}/graphblast/ext/moderngpu/include
+    OR NOT EXISTS ${THIRD_PARTY}/nacho/runtime)
     message(FATAL_ERROR
         "The submodules are missing, run: git submodule update --init --recursive")
 endif ()
@@ -37,6 +39,7 @@ add_executable(
     ${KERNELS}/partition.cu
     ${KERNELS}/pool.cu
     ${KERNELS}/utils.cu
+    ${KERNELS}/spgemm/cusparse.cpp
     ${KERNELS}/spmspv/cusparse.cpp
     ${KERNELS}/spmspv/dense.cu
     ${KERNELS}/spmspv/esc.cu
@@ -44,6 +47,18 @@ add_executable(
 )
 target_include_directories(ours_spmspv PRIVATE ${REPO}/src/cuda)
 target_link_libraries(ours_spmspv PRIVATE CCCL::CCCL CUDA::cudart CUDA::cusparse)
+
+add_executable(
+    ours_spgemm
+    ours/ours_spgemm.cu
+    ${KERNELS}/partition.cu
+    ${KERNELS}/pool.cu
+    ${KERNELS}/utils.cu
+    ${KERNELS}/spgemm/cusparse.cpp
+    ${KERNELS}/spgemm/esc.cu
+)
+target_include_directories(ours_spgemm PRIVATE ${REPO}/src/cuda)
+target_link_libraries(ours_spgemm PRIVATE CCCL::CCCL CUDA::cudart CUDA::cusparse)
 
 # ------------------------------------------------------------------------------
 # GraphBLAST
@@ -116,3 +131,28 @@ target_compile_options(
     "SHELL:-include ${CMAKE_CURRENT_SOURCE_DIR}/lay/shims/lay_malloc_fix.h"
 )
 target_link_libraries(lay_spmspv PRIVATE CUDA::cudart CUDA::cusparse)
+
+# ------------------------------------------------------------------------------
+# Nacho
+# ------------------------------------------------------------------------------
+# Builds the Nacho compiler from the submodule, and generates its SpGEMM
+set(nacho_SKIP_INSTALL_RULES ON)
+add_subdirectory(${THIRD_PARTY}/nacho nacho EXCLUDE_FROM_ALL)
+set(NACHO_GENERATED ${CMAKE_CURRENT_BINARY_DIR}/nacho_generated)
+add_custom_command(
+    OUTPUT ${NACHO_GENERATED}/spgemm_gpu.cu ${NACHO_GENERATED}/spgemm_gpu.h
+    COMMAND nacho_compiler --kernels spgemm --output-dir ${NACHO_GENERATED}
+    DEPENDS nacho_compiler
+    COMMENT "Generating SpGEMM with the Nacho compiler"
+)
+
+add_executable(nacho_spgemm nacho/nacho_spgemm.cu ${NACHO_GENERATED}/spgemm_gpu.cu)
+target_include_directories(
+    nacho_spgemm
+    PRIVATE
+    ${NACHO_GENERATED}
+    ${THIRD_PARTY}/nacho/runtime
+)
+# The generated code has device lambdas
+target_compile_options(nacho_spgemm PRIVATE -w --extended-lambda)
+target_link_libraries(nacho_spgemm PRIVATE CCCL::CCCL CUDA::cudart)

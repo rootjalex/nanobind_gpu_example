@@ -1,5 +1,6 @@
 // Shared by the benchmark executable of every system, so that all of them
-// read the same inputs and are timed the same way.
+// read the same inputs and are timed the same way. This file has the timing
+// and the SpMSpV benchmark, spgemm.h has the SpGEMM benchmark.
 //
 //   <exe> <dir> [options]
 //
@@ -23,6 +24,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace harness {
@@ -36,6 +38,31 @@ inline double now_ms() {
     return std::chrono::duration<double, std::milli>(
                std::chrono::steady_clock::now().time_since_epoch())
         .count();
+}
+
+// Calls run once as a warmup and then RUNS times. run returns a status, 0
+// for success. Returns the largest status and the median time in ms.
+template <typename Run>
+std::pair<int, double> time_median(Run run) {
+    auto time_run = [&]() {
+        const double t0 = now_ms();
+        int status = run();
+        const double ms = now_ms() - t0;
+        if (cudaGetLastError() != cudaSuccess) {
+            status = 1;
+        }
+        return std::make_pair(status, ms);
+    };
+
+    int status = time_run().first;
+    std::vector<double> times;
+    for (int i = 0; i < RUNS; i++) {
+        const auto timed = time_run();
+        status = std::max(status, timed.first);
+        times.push_back(timed.second);
+    }
+    std::sort(times.begin(), times.end());
+    return {status, times[times.size() / 2]};
 }
 
 template <typename T>
@@ -142,28 +169,11 @@ void benchmark(const std::string& dir, int n, bool takes_empty_x, SetX set_x,
         if (x_nnz == 0 && !takes_empty_x) {
             z.status = 1;
         } else {
-            auto time_run = [&]() {
-                const double t0 = now_ms();
-                int status = run();
-                const double ms = now_ms() - t0;
-                if (cudaGetLastError() != cudaSuccess) {
-                    status = 1;
-                }
-                return std::make_pair(status, ms);
-            };
-
-            int status = time_run().first;
-            std::vector<double> times;
-            for (int i = 0; i < RUNS; i++) {
-                const auto timed = time_run();
-                status = std::max(status, timed.first);
-                times.push_back(timed.second);
-            }
-            std::sort(times.begin(), times.end());
-            median = times[times.size() / 2];
+            const auto timed = time_median(run);
+            median = timed.second;
 
             z = result();
-            z.status = std::max(z.status, status);
+            z.status = std::max(z.status, timed.first);
         }
         printf("RESULT %d %d %.6f\n", k, z.status, median);
         fflush(stdout);

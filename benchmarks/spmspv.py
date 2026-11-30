@@ -7,11 +7,13 @@ import subprocess
 import tempfile
 import time
 
-import nanobind_gpu_example
 import numpy as np
 import scipy.io
 import scipy.sparse
 import torch
+from common import HARNESS, matrix_kind, matrix_size
+
+import nanobind_gpu_example
 
 # Banded matrices have BFS traversals with a huge number of small levels
 MAX_BFS_LEVELS = 2000
@@ -38,9 +40,6 @@ SYSTEMS = {
     "lay_sort_merge": "lay_spmspv --kernel sort-merge",
     "lay_sort_naive": "lay_spmspv --kernel sort-naive",
 }
-# Where `cmake -S benchmarks/harness -B build/harness` puts the executables
-HARNESS = pathlib.Path(__file__).resolve().parent.parent / "build" / "harness"
-
 # The scaling experiment: random matrices with a growing number of rows m, and
 # vectors with a fixed number of partial products. The rows of the nonzeros
 # are either any of the m rows, or only SCALING_ACTIVE_ROWS of them, which
@@ -87,17 +86,6 @@ def random_csc(m: int, n: int, degree: int, skewed: bool, seed: int, active_rows
     crd = (cols * m + rows).sort().values % m
     val = torch.rand(nnz, generator=g, device="cuda") + 0.5
     return pos.int(), crd.int(), val
-
-
-def matrix_kind(path: pathlib.Path) -> str:
-    """The "kind" in the header of a SuiteSparse Matrix Market file."""
-    with open(path, encoding="utf-8", errors="replace") as f:
-        for line in f:
-            if not line.startswith("%"):
-                break
-            if line[1:].strip().startswith("kind:"):
-                return line.split("kind:", 1)[1].strip()
-    return ""
 
 
 def load_suitesparse(path: pathlib.Path):
@@ -330,12 +318,7 @@ def suitesparse_matrices(directory: pathlib.Path, min_nnz: int) -> list[str]:
     """Names of the matrices with at least min_nnz nonzeros, smallest first."""
     sizes = []
     for path in directory.glob("*/*.mtx"):
-        with open(path, "rb") as f:
-            symmetry = f.readline().split()[4]
-            line = f.readline()
-            while line.startswith(b"%"):
-                line = f.readline()
-        nnz = int(line.split()[2]) * (1 if symmetry == b"general" else 2)
+        nnz = matrix_size(path)[2]
         if nnz >= min_nnz:
             sizes.append((nnz, path.parent.name))
     return [name for _, name in sorted(sizes)]

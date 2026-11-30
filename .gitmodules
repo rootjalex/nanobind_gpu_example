@@ -7,3 +7,6 @@
 [submodule "third_party/moderngpu"]
 	path = third_party/moderngpu
 	url = https://github.com/ctcyang/moderngpu.git
+[submodule "third_party/nacho"]
+	path = third_party/nacho
+	url = git@github.com:rootjalex/nacho.git

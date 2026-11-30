@@ -22,6 +22,8 @@ COLORS = {
     "lay_atomic_merge": "#44AA99",
     "lay_atomic_naive": "#DDCC77",
     "lay_sort_merge": "#661100",
+    "nacho": "#332288",
+    "nacho_tuned": "#AA4499",
 }
 LABELS = {
     "dense": "Dense (Ours)",
@@ -34,6 +36,8 @@ LABELS = {
     "lay_atomic_merge": "Dense-LB (Li et al.)",
     "lay_atomic_naive": "Dense-noLB (Li et al.)",
     "lay_sort_merge": "ESC-LB (Li et al.)",
+    "nacho": "Nacho",
+    "nacho_tuned": "Nacho (best blocks)",
 }
 # Marker of a failed run in the bar plots
 FAILED = {"linestyle": "", "marker": "x", "markersize": 4, "markeredgewidth": 1.2}
