@@ -26,22 +26,63 @@ struct Runs {
     const int32_t* R;
     int32_t m;
     const uint32_t* cols;
-    const float* vals;
 
     __device__ bool nonzero(int32_t t) const {
         // A new column, or the same column in the next row
         return t == 0 || cols[t] != cols[t - 1] || row_begin(R, m, t) == t;
     }
-    __device__ int32_t crd(int32_t t) const { return cols[t]; }
-    __device__ float val(int32_t t) const {
-        const int32_t end = row_end(R, m, t);
-        float sum = vals[t];
-        for (int32_t u = t + 1; u < end && cols[u] == cols[t]; u++) {
-            sum += vals[u];
-        }
-        return sum;
-    }
 };
+
+// Emit: thread t adds product t to its nonzero of C. Each warp first sums
+// its products of the same nonzero, so a nonzero gets one add per warp that
+// its products are in. val must be zero.
+__global__ void emit_kernel(Ranks ranks, const uint32_t* cols,
+                            const float* vals, int32_t n, int32_t* crd,
+                            float* val) {
+    const int32_t t = blockIdx.x * blockDim.x + threadIdx.x;
+    const int32_t warp = t / warpSize;
+    const int32_t lane = t % warpSize;
+    // The whole warp is past the last product
+    if (warp * warpSize >= n) {
+        return;
+    }
+    // Lanes of the first product of each nonzero
+    const uint32_t heads = ranks.masks[warp];
+
+    // Sum of the products of the same nonzero in the lanes up to this one.
+    // After the round with distance d, sum covers the 2 d lanes up to this
+    // one.
+    float sum = t < n ? vals[t] : 0;
+    for (int32_t d = 1; d < warpSize; d *= 2) {
+        const float before = __shfl_up_sync(0xffffffff, sum, d);
+        if (lane >= d) {
+            // The product d lanes before is of the same nonzero if no
+            // nonzero starts after it
+            const uint32_t between = ((1u << d) - 1) << (lane - d + 1);
+            if ((heads & between) == 0) {
+                sum += before;
+            }
+        }
+    }
+
+    // The last product of a nonzero in this warp has the sum
+    const bool last_lane = lane == warpSize - 1;
+    const bool last = t == n - 1 || last_lane || (heads >> (lane + 1) & 1);
+    if (t >= n || !last) {
+        return;
+    }
+    const int32_t o = ranks.before(t + 1) - 1;
+    crd[o] = cols[t];
+    // Only a nonzero with products in other warps needs an atomic add
+    const bool starts_here = (heads & ((2u << lane) - 1)) != 0;
+    const bool ends_here =
+        t == n - 1 || !last_lane || (ranks.masks[warp + 1] & 1);
+    if (starts_here && ends_here) {
+        val[o] = sum;
+    } else {
+        atomicAdd(&val[o], sum);
+    }
+}
 
 // Thread i writes the offset of row i of C, which is the number of nonzeros
 // before the first product of the row
@@ -82,14 +123,19 @@ CSRMatrixOut spgemm_esc(const CSRMatrix& A, const CSRMatrix& B) {
     });
 
     // Compress: add the products with the same row and column
-    const Runs runs{R.ptr, A.m, d_cols.Current(), d_vals.Current()};
+    const uint32_t* sorted_cols = d_cols.Current();
     Buffer<uint32_t> masks(num_warps(n) + 1);
     Buffer<int32_t> offsets(num_warps(n) + 1);
     const Ranks ranks{masks.ptr, offsets.ptr};
-    const int32_t nnz = count(runs, n, masks.ptr, offsets.ptr);
-    const Compressed C = emit(runs, ranks, n, nnz);
-    Buffer<int32_t> C_crd(C.crd);
-    Buffer<float> C_val(C.val);
+    const int32_t nnz =
+        count(Runs{R.ptr, A.m, sorted_cols}, n, masks.ptr, offsets.ptr);
+    Buffer<int32_t> C_crd(nnz);
+    Buffer<float> C_val(nnz);
+    CHECK_CUDA(cudaMemsetAsync(C_val.ptr, 0, nnz * sizeof(float),
+                               DEFAULT_STREAM));
+    emit_kernel<<<num_blocks(n), BLOCK_SIZE, 0, DEFAULT_STREAM>>>(
+        ranks, sorted_cols, d_vals.Current(), n, C_crd.ptr, C_val.ptr);
+    CHECK_CUDA(cudaGetLastError());
 
     row_offsets_kernel<<<num_blocks(A.m + 1), BLOCK_SIZE, 0, DEFAULT_STREAM>>>(
         R.ptr, ranks, A.m, C_pos.ptr);

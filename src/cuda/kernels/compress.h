@@ -9,7 +9,7 @@
 // values of the slots that hold a nonzero. The nonzeros keep the order of
 // their slots.
 //
-// A Slots type says which slots hold a nonzero:
+// A Slots type says which slots hold a nonzero. count only needs nonzero.
 //     bool nonzero(int32_t slot)
 //     int32_t crd(int32_t slot)
 //     float val(int32_t slot)
