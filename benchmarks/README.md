@@ -11,6 +11,7 @@ the same inputs and share the timing loop in `harness/harness.h`.
 | `esc`              | Our ESC variant, 32-bit sort              | `src/cuda/kernels/spmspv`     |
 | `esc_min_bits`     | Our ESC variant, sort on the bits of m    | `src/cuda/kernels/spmspv`     |
 | `hash`             | Our hash variant                          | `src/cuda/kernels/spmspv`     |
+| `hash_dense`       | Our hash variant, flushed to a dense z    | `src/cuda/kernels/spmspv`     |
 | `cusparse`         | cuSPARSE SpGEMM, x as a one-row matrix    | CUDA toolkit                  |
 | `graphblast`       | GraphBLAST `vxm`                          | `third_party/graphblast`      |
 | `lay_atomic_merge` | Li et al., atomic, load-balanced          | `third_party/spmspv-adaptive` |
@@ -57,7 +58,7 @@ uv run python benchmarks/spmspv.py --suitesparse <suitesparse> --min-nnz 1000000
 uv run python benchmarks/spmspv.py --suitesparse <snap> --min-nnz 1000000 \
     --all-bfs-levels --csv benchmarks/results/snap/spmspv.csv
 # Random matrices with a growing number of rows
-uv run python benchmarks/spmspv.py --scaling --systems dense,esc,esc_min_bits,hash \
+uv run python benchmarks/spmspv.py --scaling --systems dense,esc,esc_min_bits,hash,hash_dense \
     --csv benchmarks/results/scaling/spmspv.csv
 ```
 

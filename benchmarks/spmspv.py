@@ -23,13 +23,14 @@ BASELINE_VECTOR_S = 10
 BASELINE_RESTARTS = 5
 
 # Every system is an executable of benchmarks/harness, run with these options.
-# The first five are our variants, the others are GraphBLAST and the kernels
+# The first six are our variants, the others are GraphBLAST and the kernels
 # of Li et al.
 SYSTEMS = {
     "dense": "ours_spmspv --variant dense",
     "esc": "ours_spmspv --variant esc",
     "esc_min_bits": "ours_spmspv --variant esc_min_bits",
     "hash": "ours_spmspv --variant hash",
+    "hash_dense": "ours_spmspv --variant hash_dense",
     "cusparse": "ours_spmspv --variant cusparse",
     "graphblast": "grb_spmspv",
     "lay_atomic_merge": "lay_spmspv --kernel atomic-merge",

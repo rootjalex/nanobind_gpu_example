@@ -1,4 +1,3 @@
-#include <algorithm>
 #include <cub/device/device_reduce.cuh>
 #include <cuda/std/functional>
 
@@ -35,21 +34,29 @@ SparseVectorOut spmspv_esc(const CSCMatrix& A, const SparseVector& x,
     // Sort
     const bool in_alt =
         sort_pairs(keys.ptr, keys_alt.ptr, vals.ptr, vals_alt.ptr, n,
-                   min_bits ? row_bits(A.m) : 32);
+                   min_bits ? index_bits(A.m) : 32);
     const uint32_t* sorted_keys = in_alt ? keys_alt.ptr : keys.ptr;
     const float* sorted_vals = in_alt ? vals_alt.ptr : vals.ptr;
+    // The other buffers are free
+    uint32_t* unique_keys = in_alt ? keys.ptr : keys_alt.ptr;
+    float* sums = in_alt ? vals.ptr : vals_alt.ptr;
 
     // Compress
-    const int32_t max_nnz = std::min(n, A.m);
-    Buffer<int32_t> z_crd(max_nnz);
-    Buffer<float> z_val(max_nnz);
     Buffer<int32_t> z_nnz(1);
     run_cub([&](void* temp, size_t& bytes) {
         return cub::DeviceReduce::ReduceByKey(
-            temp, bytes, sorted_keys, reinterpret_cast<uint32_t*>(z_crd.ptr),
-            sorted_vals, z_val.ptr, z_nnz.ptr, ::cuda::std::plus<>{}, n,
-            DEFAULT_STREAM);
+            temp, bytes, sorted_keys, unique_keys, sorted_vals, sums, z_nnz.ptr,
+            ::cuda::std::plus<>{}, n, DEFAULT_STREAM);
     });
+    const int32_t nnz = read_scalar(z_nnz.ptr);
 
-    return {z_crd.release(), z_val.release(), read_scalar(z_nnz.ptr)};
+    // Copy to buffers of the right size
+    Buffer<int32_t> z_crd(nnz);
+    Buffer<float> z_val(nnz);
+    CHECK_CUDA(cudaMemcpyAsync(z_crd.ptr, unique_keys, nnz * sizeof(int32_t),
+                               cudaMemcpyDeviceToDevice, DEFAULT_STREAM));
+    CHECK_CUDA(cudaMemcpyAsync(z_val.ptr, sums, nnz * sizeof(float),
+                               cudaMemcpyDeviceToDevice, DEFAULT_STREAM));
+
+    return {z_crd.release(), z_val.release(), nnz};
 }

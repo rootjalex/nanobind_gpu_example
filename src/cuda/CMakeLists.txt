@@ -9,19 +9,21 @@ target_sources(
     spmspv.cpp
     kernels/add.cu
     kernels/add.h
+    kernels/compress.h
     kernels/free.cu
     kernels/free.h
+    kernels/launch.h
+    kernels/partition.cu
+    kernels/partition.h
     kernels/pool.cu
     kernels/pool.h
     kernels/utils.cu
     kernels/utils.h
     kernels/spmspv/common.h
-    kernels/spmspv/compress.h
     kernels/spmspv/cusparse.cpp
     kernels/spmspv/dense.cu
     kernels/spmspv/esc.cu
     kernels/spmspv/hash.cu
-    kernels/spmspv/partition.cu
     kernels/spmspv/spmspv.h
 )
 

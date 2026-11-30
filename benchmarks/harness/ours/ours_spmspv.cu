@@ -1,7 +1,7 @@
 // Times our SpMSpV variants on inputs written by benchmarks/spmspv.py, see
 // ../harness.h.
 //
-//   ours_spmspv <dir> --variant dense|esc|esc_min_bits|hash|cusparse
+//   ours_spmspv <dir> --variant dense|esc|esc_min_bits|hash|hash_dense|cusparse
 
 #include <cstring>
 #include <functional>
@@ -27,6 +27,8 @@ int main(int argc, char** argv) {
         };
     } else if (name == "hash") {
         variant = spmspv_hash;
+    } else if (name == "hash_dense") {
+        variant = spmspv_hash_dense;
     } else if (name == "cusparse") {
         variant = spmspv_cusparse;
     } else {

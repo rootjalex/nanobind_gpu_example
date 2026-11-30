@@ -67,6 +67,7 @@ void bind_variant(nb::module_& m, const char* name,
 void bind_spmspv(nb::module_& m) {
     bind_variant(m, "spmspv_dense", spmspv_dense);
     bind_variant(m, "spmspv_hash", spmspv_hash);
+    bind_variant(m, "spmspv_hash_dense", spmspv_hash_dense);
     bind_variant(m, "spmspv_cusparse", spmspv_cusparse);
 
     m.def(

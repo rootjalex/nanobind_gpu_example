@@ -39,5 +39,8 @@ SparseVectorOut spmspv_esc(const CSCMatrix& A, const SparseVector& x,
 // table is then compressed and sorted.
 SparseVectorOut spmspv_hash(const CSCMatrix& A, const SparseVector& x);
 
+// Hash tables in shared memory, flushed with atomic adds into a dense vector.
+// The dense vector is then compressed.
+SparseVectorOut spmspv_hash_dense(const CSCMatrix& A, const SparseVector& x);
 // cuSPARSE SpGEMM, with x as a matrix with one row
 SparseVectorOut spmspv_cusparse(const CSCMatrix& A, const SparseVector& x);

@@ -34,13 +34,13 @@ set(KERNELS ${REPO}/src/cuda/kernels)
 add_executable(
     ours_spmspv
     ours/ours_spmspv.cu
+    ${KERNELS}/partition.cu
     ${KERNELS}/pool.cu
     ${KERNELS}/utils.cu
     ${KERNELS}/spmspv/cusparse.cpp
     ${KERNELS}/spmspv/dense.cu
     ${KERNELS}/spmspv/esc.cu
     ${KERNELS}/spmspv/hash.cu
-    ${KERNELS}/spmspv/partition.cu
 )
 target_include_directories(ours_spmspv PRIVATE ${REPO}/src/cuda)
 target_link_libraries(ours_spmspv PRIVATE CCCL::CCCL CUDA::cudart CUDA::cusparse)

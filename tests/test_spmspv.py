@@ -9,6 +9,7 @@ IMPLS = {
     "esc": nanobind_gpu_example.spmspv_esc,
     "esc_min_bits": lambda *args: nanobind_gpu_example.spmspv_esc(*args, min_bits=True),
     "hash": nanobind_gpu_example.spmspv_hash,
+    "hash_dense": nanobind_gpu_example.spmspv_hash_dense,
     "cusparse": nanobind_gpu_example.spmspv_cusparse,
 }
 

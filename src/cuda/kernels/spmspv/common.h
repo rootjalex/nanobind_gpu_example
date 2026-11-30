@@ -1,38 +1,18 @@
 #pragma once
 
-#include <climits>
 #include <cub/device/device_radix_sort.cuh>
-#include <cub/device/device_scan.cuh>
 #include <cuda/std/algorithm>
-#include <cuda/std/bit>
 
-#include "kernels/pool.h"
-#include "kernels/utils.h"
+#include "kernels/launch.h"
+#include "kernels/partition.h"
 #include "spmspv.h"
-
-const uint32_t BLOCK_SIZE = 256;
-
-// Number of blocks to launch n threads
-inline uint32_t num_blocks(int32_t n) {
-    // Thread indices are int32_t
-    if (n > INT32_MAX - static_cast<int32_t>(BLOCK_SIZE)) {
-        throw std::length_error("Failed to launch kernel, too many threads");
-    }
-    return (n + BLOCK_SIZE - 1) / BLOCK_SIZE;
-}
-
-// Calls a cub algorithm twice, first to get the temporary storage size
-template <typename F>
-void run_cub(F&& f) {
-    size_t bytes = 0;
-    CHECK_CUDA(f(nullptr, bytes));
-    Buffer<char> temp(bytes);
-    CHECK_CUDA(f(temp.ptr, bytes));
-}
 
 // Fills T (nnz(x) + 1 entries) with the offset of each column's products.
 // Returns the total number of products n, which is also T[nnz(x)].
-int32_t partition(const CSCMatrix& A, const SparseVector& x, int32_t* T);
+inline int32_t partition(const CSCMatrix& A, const SparseVector& x,
+                         int32_t* T) {
+    return partition(A.pos, x.crd, x.nnz, T);
+}
 
 struct Product {
     int32_t i;
@@ -81,9 +61,4 @@ inline bool sort_pairs(uint32_t* keys, uint32_t* keys_alt, float* vals,
                                                0, end_bit, DEFAULT_STREAM);
     });
     return d_keys.Current() == keys_alt;
-}
-
-// Number of bits in a row index of a matrix with m rows
-inline int row_bits(int32_t m) {
-    return cuda::std::bit_width(static_cast<uint32_t>(m - 1));
 }

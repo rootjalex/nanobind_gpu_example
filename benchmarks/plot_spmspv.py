@@ -14,6 +14,7 @@ COLORS = {
     "dense": "#88CCEE",
     "esc": "#CC6677",
     "hash": "#999933",
+    "hash_dense": "#EE7733",
     "esc_full": "#882255",
     "best": "#332288",
     "cusparse": "#117733",
@@ -26,6 +27,7 @@ LABELS = {
     "dense": "Dense (Ours)",
     "esc": "ESC (Ours)",
     "hash": "Hash (Ours)",
+    "hash_dense": "Hash-Dense (Ours)",
     "best": "Best of ours",
     "cusparse": "cuSPARSE",
     "graphblast": "GraphBLAST",
@@ -73,6 +75,7 @@ def load(path: pathlib.Path) -> dict[str, np.ndarray]:
     # ESC sorts on the bits needed for m rows unless stated otherwise
     columns = {"esc_full": "esc_ms", "esc": "esc_min_bits_ms"}
     columns.update({name: f"{name}_ms" for name in ("dense", "hash", "cusparse")})
+    columns["hash_dense"] = "hash_dense_ms"
     columns.update({name: f"{name}_ms" for name in ["graphblast", *LAY]})
     # Only the systems that the benchmark ran
     for name, column in columns.items():
@@ -80,10 +83,17 @@ def load(path: pathlib.Path) -> dict[str, np.ndarray]:
             data[name] = data.pop(column).astype(float)
     if "kind" in data:
         data["class"] = np.array([matrix_class(kind) for kind in data["kind"]])
-    ours = np.stack([data["dense"], data["esc"], data["hash"]])
-    data["best"] = np.nanmin(ours, axis=0)
-    data["fastest"] = np.array(["dense", "esc", "hash"])[np.nanargmin(ours, axis=0)]
+    ours = variants(data)
+    times = np.stack([data[name] for name in ours])
+    data["best"] = np.nanmin(times, axis=0)
+    data["fastest"] = np.array(ours)[np.nanargmin(times, axis=0)]
     return data
+
+
+def variants(data) -> list[str]:
+    """Our variants that the benchmark ran, apart from the 32-bit ESC."""
+    names = ["dense", "esc", "hash", "hash_dense"]
+    return [name for name in names if name in data]
 
 
 def geomean(values: np.ndarray) -> float:
@@ -363,10 +373,10 @@ def scaling(data, series: list[str], stem: pathlib.Path, labels=LABELS):
 
             lines = [
                 f"{'rows':<12}{'nnz(z)':>10}"
-                + "".join(f"{labels[n]:>14}" for n in series)
+                + "".join(f"{labels[n]:>19}" for n in series)
             ]
             for row in rows:
-                cells = "".join(f"{data[name][row]:>14.3f}" for name in series)
+                cells = "".join(f"{data[name][row]:>19.3f}" for name in series)
                 lines.append(f"{data['m'][row]:<12}{data['z_nnz'][row]:>10}{cells}")
             pathlib.Path(f"{path}.txt").write_text("\n".join(lines) + "\n")
             print(f"wrote {path}.pdf, .png and .txt")
@@ -395,17 +405,17 @@ def main():
     args.out.mkdir(parents=True, exist_ok=True)
     data = load(args.csv)
     if args.scaling:
-        scaling(data, ["dense", "esc", "hash"], args.out / "spmspv_rows")
+        scaling(data, variants(data), args.out / "spmspv_rows")
         return
 
     if args.bars:
-        series = ["dense", "esc", "hash", "cusparse", "graphblast"]
+        series = [*variants(data), "cusparse", "graphblast"]
         series += LAY
         series = [name for name in series if name in data]
         bars(data, series, args.reference, args.out / "spmspv")
         return
 
-    figures(data, ["dense", "esc", "hash"], args.out / "spmspv_variants")
+    figures(data, variants(data), args.out / "spmspv_variants")
     figures(data, ["best", "cusparse"], args.out / "spmspv_vs_cusparse")
     figures(data, ["dense", "cusparse"], args.out / "spmspv_dense_vs_cusparse")
     figures(data, ["esc", "cusparse"], args.out / "spmspv_esc_vs_cusparse")
