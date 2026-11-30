@@ -6,6 +6,7 @@ target_sources(
     nanobind_gpu_example_ext
     PRIVATE
     add.cpp
+    spgemm.cpp
     spmspv.cpp
     kernels/add.cu
     kernels/add.h
@@ -19,6 +20,9 @@ target_sources(
     kernels/pool.h
     kernels/utils.cu
     kernels/utils.h
+    kernels/spgemm/common.h
+    kernels/spgemm/esc.cu
+    kernels/spgemm/spgemm.h
     kernels/spmspv/common.h
     kernels/spmspv/cusparse.cpp
     kernels/spmspv/dense.cu

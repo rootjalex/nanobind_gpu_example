@@ -17,4 +17,6 @@ void synchronize();
 #if defined(USE_CUDA)
 // Adds the SpMSpV functions to the module (CUDA only)
 void bind_spmspv(nb::module_& m);
+// Adds the SpGEMM functions to the module (CUDA only)
+void bind_spgemm(nb::module_& m);
 #endif

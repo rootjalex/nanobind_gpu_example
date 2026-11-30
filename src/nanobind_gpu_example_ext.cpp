@@ -53,5 +53,6 @@ NB_MODULE(nanobind_gpu_example_ext, m) {
 
 #if defined(USE_CUDA)
     bind_spmspv(m);
+    bind_spgemm(m);
 #endif
 }
