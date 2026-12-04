@@ -86,29 +86,33 @@ __global__ void emit_kernel(Slots slots, Ranks ranks, int32_t n_warps,
     val[o] = slots.val(slot);
 }
 
-// Count and sum. Fills masks and offsets (num_warps(size) + 1 entries each)
-// for Ranks, and returns the number of nonzeros.
-template <typename Slots>
-int32_t count(Slots slots, int32_t size, uint32_t* masks, int32_t* offsets) {
+// Sum: turns the counts of the warps of `size` slots into offsets, in place.
+// masks and offsets have num_warps(size) + 1 entries. The last offset is the
+// number of nonzeros.
+inline void sum_counts(uint32_t* masks, int32_t* offsets, int32_t size) {
     const int32_t n_warps = num_warps(size);
-
-    // Count, into offsets
-    count_kernel<Slots><<<num_blocks(size), BLOCK_SIZE, 0, DEFAULT_STREAM>>>(
-        slots, size, masks, offsets);
-    CHECK_CUDA(cudaGetLastError());
     // The entry after the last warp has no nonzeros, so its offset is the
     // total
     CHECK_CUDA(
         cudaMemsetAsync(masks + n_warps, 0, sizeof(uint32_t), DEFAULT_STREAM));
     CHECK_CUDA(cudaMemsetAsync(offsets + n_warps, 0, sizeof(int32_t),
                                DEFAULT_STREAM));
-
-    // Sum, in place
     run_cub([&](void* temp, size_t& bytes) {
         return cub::DeviceScan::ExclusiveSum(temp, bytes, offsets, n_warps + 1,
                                              DEFAULT_STREAM);
     });
-    return read_scalar(offsets + n_warps);
+}
+
+// Count and sum. Fills masks and offsets (num_warps(size) + 1 entries each)
+// for Ranks, and returns the number of nonzeros.
+template <typename Slots>
+int32_t count(Slots slots, int32_t size, uint32_t* masks, int32_t* offsets) {
+    // Count, into offsets
+    count_kernel<Slots><<<num_blocks(size), BLOCK_SIZE, 0, DEFAULT_STREAM>>>(
+        slots, size, masks, offsets);
+    CHECK_CUDA(cudaGetLastError());
+    sum_counts(masks, offsets, size);
+    return read_scalar(offsets + num_warps(size));
 }
 
 // Emit, for the ranks and the number of nonzeros that count returned

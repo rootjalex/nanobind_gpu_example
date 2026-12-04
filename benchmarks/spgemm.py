@@ -20,6 +20,12 @@ SYSTEM_S = 600
 # block counts are for the best time that Nacho can reach on a matrix.
 SYSTEMS = {
     "esc": "ours_spgemm --variant esc",
+    "esc_wide_keys": "ours_spgemm --variant esc_wide_keys",
+    "block_esc": "ours_spgemm --variant block_esc",
+    "block_esc_wide_keys": "ours_spgemm --variant block_esc_wide_keys",
+    "block_esc_merge": "ours_spgemm --variant block_esc_merge",
+    "hash_esc": "ours_spgemm --variant hash_esc",
+    "hash_esc_wide_keys": "ours_spgemm --variant hash_esc_wide_keys",
     "cusparse": "ours_spgemm --variant cusparse",
     "nacho_256": "nacho_spgemm --blocks 256",
     "nacho_1024": "nacho_spgemm --blocks 1024",

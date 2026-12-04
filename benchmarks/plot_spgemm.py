@@ -7,19 +7,13 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
-from plot_spmspv import (
-    COLORS,
-    LABELS,
-    failures,
-    label_log_axis,
-    matrix_class,
-    scatter,
-    stats,
-    summary,
-)
+import plot_spmspv
+from plot_spmspv import LABELS, failures, matrix_class, scatter, summary
 
 # Thread blocks in Nacho's own benchmarks
 NACHO_BLOCKS = 256
+# Our variants
+OURS = ["esc", "block_esc", "hash_esc"]
 
 
 def load(paths: list[pathlib.Path]) -> dict[str, np.ndarray]:
@@ -38,8 +32,19 @@ def load(paths: list[pathlib.Path]) -> dict[str, np.ndarray]:
     data = {"matrix": np.array([row["matrix"] for row in rows])}
     for name in ("m", "nnz", "products", "c_nnz"):
         data[name] = np.array([int(row[name]) for row in rows])
-    for name in ("esc", "cusparse"):
+    for name in (
+        "esc",
+        "esc_wide_keys",
+        "block_esc",
+        "block_esc_wide_keys",
+        "block_esc_merge",
+        "hash_esc",
+        "hash_esc_wide_keys",
+        "cusparse",
+    ):
         data[name] = times(f"{name}_ms")
+    # The fastest of our variants on each matrix
+    data["best"] = np.fmin.reduce([data[name] for name in OURS])
     # Nacho with the block count of its benchmarks, and with the best one on
     # the matrices where every block count ran
     blocks = sorted({name for row in rows for name in row if name.startswith("nacho_")})
@@ -57,6 +62,8 @@ def figure(data, series: list[str], stem: pathlib.Path, labels=LABELS):
     ok = np.ones(len(data["products"]), dtype=bool)
     for name in series:
         ok &= ~np.isnan(data[name])
+    if not ok.any():
+        return
 
     fig, ax = plt.subplots(figsize=(5.5, 3.0))
     scatter(ax, data, ok, series, labels)
@@ -72,53 +79,17 @@ def figure(data, series: list[str], stem: pathlib.Path, labels=LABELS):
 
 def speedup_figure(data, ours: str, others: list[str], stem: pathlib.Path):
     """Speedup of ours over each other series, against the number of products."""
-    fig, ax = plt.subplots(figsize=(5.5, 3.0))
-    lines = [f"speedup of {LABELS[ours]}, on the matrices where both ran"]
-    speedups = {}
-    for other in others:
-        ok = ~np.isnan(data[ours]) & ~np.isnan(data[other])
-        speedups[other] = data[other][ok] / data[ours][ok]
-        ax.scatter(
-            data["products"][ok],
-            speedups[other],
-            color=COLORS[other],
-            s=5,
-            linewidths=0,
-            alpha=0.8,
-            label=LABELS[other],
-        )
-        faster = int((speedups[other] > 1).sum())
-        lines.append(f"  over {LABELS[other]}: {stats(speedups[other])}")
-        lines.append(f"    faster on {faster} of {ok.sum()}")
-    ax.axhline(1, color="black", linewidth=0.8)
-    ax.set_xscale("log")
-    # A linear axis, unless the speedups are too far apart to read on one
-    values = np.concatenate(list(speedups.values()))
-    if values.max() / values.min() > 10:
-        ax.set_yscale("log")
-        label_log_axis(ax.yaxis, *ax.get_ylim())
-    ax.set_xlabel("Partial products")
-    ax.set_ylabel("Speedup")
-    ax.grid(True, color="#DDDDDD", linewidth=0.6)
-    ax.set_axisbelow(True)
-    # Above the axes, so that no point is hidden
-    ax.legend(
-        loc="lower center",
-        bbox_to_anchor=(0.5, 1.0),
-        ncol=len(others),
-        fontsize=8,
-        frameon=False,
-        markerscale=2,
-    )
-    fig.tight_layout()
-    for suffix in (".pdf", ".png"):
-        fig.savefig(f"{stem}{suffix}", dpi=200)
-    plt.close(fig)
+    every = np.ones(len(data["products"]), dtype=bool)
+    plot_spmspv.speedup_figure(data, every, ours, others, stem)
 
-    names = [ours, *others]
-    lines += ["", *failures({name: data[name] for name in names}, LABELS)]
-    pathlib.Path(f"{stem}.txt").write_text("\n".join(lines) + "\n")
-    print(f"wrote {stem}.pdf, .png and .txt")
+
+def versus(data, ours: str, other: str, stem: pathlib.Path):
+    """Plots of ours against one other series.
+
+    <stem> has the runtimes and <stem>_speedup has the speedup of ours.
+    """
+    figure(data, [ours, other], stem)
+    speedup_figure(data, ours, [other], pathlib.Path(f"{stem}_speedup"))
 
 
 def main():
@@ -129,22 +100,45 @@ def main():
     args.out.mkdir(parents=True, exist_ok=True)
     data = load(args.csv)
 
-    figure(data, ["esc", "cusparse", "nacho"], args.out / "spgemm")
-    figure(data, ["esc", "cusparse"], args.out / "spgemm_vs_cusparse")
+    # Our variants that the benchmark ran
+    ours = [name for name in OURS if not np.isnan(data[name]).all()]
+    figure(data, [*ours, "cusparse", "nacho"], args.out / "spgemm")
+    figure(data, ours, args.out / "spgemm_variants")
+    # Columns and sort keys with the bits needed for the columns of the
+    # matrix, against the bits of any column
+    versus(data, "esc", "esc_wide_keys", args.out / "spgemm_esc_keys")
+    versus(
+        data,
+        "block_esc",
+        "block_esc_wide_keys",
+        args.out / "spgemm_block_esc_keys",
+    )
+    versus(data, "hash_esc", "hash_esc_wide_keys", args.out / "spgemm_hash_esc_keys")
+    # The radix sort of the thread blocks, against a merge sort
+    versus(
+        data,
+        "block_esc",
+        "block_esc_merge",
+        args.out / "spgemm_block_esc_sort",
+    )
+    versus(data, "best", "cusparse", args.out / "spgemm_vs_cusparse")
+    speedup_figure(data, "best", ["cusparse", "nacho"], args.out / "spgemm_speedup")
+    for name in ours:
+        versus(data, name, "cusparse", args.out / f"spgemm_{name}_vs_cusparse")
+        speedup_figure(
+            data, name, ["cusparse", "nacho"], args.out / f"spgemm_{name}_speedup"
+        )
     figure(
         data,
         ["esc", "nacho"],
         args.out / "spgemm_vs_nacho",
         labels={"esc": "Ours", "nacho": "Nacho"},
     )
-    speedup_figure(data, "esc", ["cusparse", "nacho"], args.out / "spgemm_speedup")
 
     # The matrices that every block count of Nacho was run on
     tuned = {name: values[data["all_blocks"]] for name, values in data.items()}
     figure(tuned, ["nacho", "nacho_tuned"], args.out / "spgemm_nacho_blocks")
-    speedup_figure(
-        tuned, "esc", ["nacho", "nacho_tuned"], args.out / "spgemm_speedup_nacho"
-    )
+    speedup_figure(tuned, "esc", ["nacho_tuned"], args.out / "spgemm_speedup_nacho")
 
 
 if __name__ == "__main__":

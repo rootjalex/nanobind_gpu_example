@@ -31,9 +31,17 @@ struct SparseVectorOut {
 // Atomic adds into a dense vector, then compresses the dense vector
 SparseVectorOut spmspv_dense(const CSCMatrix& A, const SparseVector& x);
 
-// Expand, sort, compress. min_bits only sorts on the bits needed for m rows
+// Expand, sort, compress. With min_bits, the rows of the products have the
+// narrowest type that fits m rows, and the sort is on the bits needed for m
+// rows. Without, they are 32-bit and the sort is on all their bits.
 SparseVectorOut spmspv_esc(const CSCMatrix& A, const SparseVector& x,
                            bool min_bits);
+
+// ESC, after each thread block sorts its products by row and adds the ones
+// of the same row in shared memory. min_bits is as in spmspv_esc, for the
+// sort of the thread blocks and the sort after it.
+SparseVectorOut spmspv_block_esc(const CSCMatrix& A, const SparseVector& x,
+                                 bool min_bits);
 
 // Hash tables in shared memory, flushed to a global hash table. The global
 // table is then compressed and sorted.

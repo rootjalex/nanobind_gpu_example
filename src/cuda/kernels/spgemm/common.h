@@ -1,7 +1,5 @@
 #pragma once
 
-#include <cuda/std/algorithm>
-
 #include "kernels/launch.h"
 #include "kernels/partition.h"
 #include "spgemm.h"
@@ -24,14 +22,18 @@ struct Product {
     float v;
 };
 
-// The t-th product
+// The t-th product, which is of the nonzero jp of A
 __device__ inline Product get_product(const CSRMatrix& A, const CSRMatrix& B,
-                                      const int32_t* T, int32_t t) {
-    // The nonzero A(i, j) of the product
-    const int32_t jp = cuda::std::upper_bound(T, T + A.nnz, t) - T - 1;
+                                      const int32_t* T, int32_t jp, int32_t t) {
     // The nonzero B(j, k) of the product
     const int32_t kp = B.pos[A.crd[jp]] + t - T[jp];
     return {B.crd[kp], A.val[jp] * B.val[kp]};
+}
+
+// The t-th product
+__device__ inline Product get_product(const CSRMatrix& A, const CSRMatrix& B,
+                                      const int32_t* T, int32_t t) {
+    return get_product(A, B, T, find_offset(T, A.nnz, t), t);
 }
 
 // Thread i writes the offset of the products of row i
@@ -51,26 +53,26 @@ inline void row_products(const CSRMatrix& A, const int32_t* T, int32_t* R) {
     CHECK_CUDA(cudaGetLastError());
 }
 
-// First product of the row of product t
-__device__ inline int32_t row_begin(const int32_t* R, int32_t m, int32_t t) {
-    return *(cuda::std::upper_bound(R, R + m + 1, t) - 1);
-}
-
-// One past the last product of the row of product t
-__device__ inline int32_t row_end(const int32_t* R, int32_t m, int32_t t) {
-    return *cuda::std::upper_bound(R, R + m + 1, t);
-}
-
-// Thread t computes one product and scatters it
+// Computes the n products and scatters them, in rounds: see ROUNDS
 template <typename Scatter>
 __global__ void execute_kernel(CSRMatrix A, CSRMatrix B, const int32_t* T,
                                int32_t n, Scatter scatter) {
-    const int32_t t = blockIdx.x * blockDim.x + threadIdx.x;
-    if (t >= n) {
-        return;
+    const int32_t thread = blockIdx.x * blockDim.x + threadIdx.x;
+    const int32_t lane = thread % warpSize;
+    const int32_t warp_begin = (thread - lane) * ROUNDS;
+    // The nonzero of A of the product of the round before
+    int32_t jp = 0;
+    for (int32_t round = 0; round < ROUNDS; round++) {
+        const int32_t t = warp_begin + round * warpSize + lane;
+        const int32_t last_jp = __shfl_sync(0xffffffff, jp, warpSize - 1);
+        if (t >= n) {
+            continue;
+        }
+        jp = round == 0 ? find_offset(T, A.nnz, t)
+                        : find_offset(T, A.nnz, last_jp, t);
+        const Product product = get_product(A, B, T, jp, t);
+        scatter(t, product.k, product.v);
     }
-    const Product product = get_product(A, B, T, t);
-    scatter(t, product.k, product.v);
 }
 
 template <typename Scatter>
@@ -80,7 +82,8 @@ void execute(const CSRMatrix& A, const CSRMatrix& B, const int32_t* T,
         return;
     }
     execute_kernel<Scatter>
-        <<<num_blocks(n), BLOCK_SIZE, 0, DEFAULT_STREAM>>>(A, B, T, n, scatter);
+        <<<num_round_blocks(n), BLOCK_SIZE, 0, DEFAULT_STREAM>>>(A, B, T, n,
+                                                                 scatter);
     CHECK_CUDA(cudaGetLastError());
 }
 

@@ -40,6 +40,7 @@ add_executable(
     ${KERNELS}/pool.cu
     ${KERNELS}/utils.cu
     ${KERNELS}/spgemm/cusparse.cpp
+    ${KERNELS}/spmspv/block_esc.cu
     ${KERNELS}/spmspv/cusparse.cpp
     ${KERNELS}/spmspv/dense.cu
     ${KERNELS}/spmspv/esc.cu
@@ -54,8 +55,10 @@ add_executable(
     ${KERNELS}/partition.cu
     ${KERNELS}/pool.cu
     ${KERNELS}/utils.cu
+    ${KERNELS}/spgemm/block_esc.cu
     ${KERNELS}/spgemm/cusparse.cpp
     ${KERNELS}/spgemm/esc.cu
+    ${KERNELS}/spgemm/hash_esc.cu
 )
 target_include_directories(ours_spgemm PRIVATE ${REPO}/src/cuda)
 target_link_libraries(ours_spgemm PRIVATE CCCL::CCCL CUDA::cudart CUDA::cusparse)

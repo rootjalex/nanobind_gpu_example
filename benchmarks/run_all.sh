@@ -28,7 +28,7 @@ uv run python benchmarks/spmspv.py --suitesparse "$snap" --min-nnz 1000000 \
     --all-bfs-levels --csv $results/snap/spmspv.csv > $results/snap/spmspv.log
 # SpMSpV on random matrices with a growing number of rows
 uv run python benchmarks/spmspv.py --scaling \
-    --systems dense,esc,esc_min_bits,hash,hash_dense \
+    --systems dense,esc,esc_min_bits,block_esc,block_esc_min_bits,hash,hash_dense \
     --csv $results/scaling/spmspv.csv > $results/scaling/spmspv.log
 
 uv run python benchmarks/plot_spgemm.py $results/suitesparse/spgemm.csv \

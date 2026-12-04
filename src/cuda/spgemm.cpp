@@ -33,8 +33,7 @@ CSRMatrix make_csr(const std::string& name, const GPUVector<int32_t>& pos,
 
 // Binds a variant with the signature (A, B) -> C
 void bind_variant(nb::module_& m, const char* name,
-                  CSRMatrixOut (*variant)(const CSRMatrix&,
-                                          const CSRMatrix&)) {
+                  CSRMatrixOut (*variant)(const CSRMatrix&, const CSRMatrix&)) {
     m.def(
         name,
         [variant](
@@ -63,6 +62,31 @@ void bind_variant(nb::module_& m, const char* name,
 }  // namespace
 
 void bind_spgemm(nb::module_& m) {
-    bind_variant(m, "spgemm_esc", spgemm_esc);
+    bind_variant(m, "spgemm_esc", spgemm_esc<true>);
+    bind_variant(m, "spgemm_esc_wide_keys", spgemm_esc<false>);
+    bind_variant(m, "spgemm_block_esc", spgemm_block_esc<true, true>);
+    bind_variant(m, "spgemm_block_esc_wide_keys",
+                 spgemm_block_esc<false, true>);
+    bind_variant(m, "spgemm_block_esc_merge", spgemm_block_esc<true, false>);
+    bind_variant(m, "spgemm_block_esc_segmented",
+                 spgemm_block_esc_segmented<SegmentSort::Radix, false>);
+    bind_variant(m, "spgemm_block_esc_segmented_dispatch",
+                 spgemm_block_esc_segmented<SegmentSort::Radix, true>);
+    bind_variant(m, "spgemm_block_esc_segmented_fused",
+                 spgemm_block_esc_segmented<SegmentSort::RadixFused, false>);
+    bind_variant(m, "spgemm_block_esc_segmented_fused_dispatch",
+                 spgemm_block_esc_segmented<SegmentSort::RadixFused, true>);
+    bind_variant(m, "spgemm_block_esc_segmented_lookup",
+                 spgemm_block_esc_segmented<SegmentSort::RadixLookup, false>);
+    bind_variant(m, "spgemm_block_esc_segmented_lookup_dispatch",
+                 spgemm_block_esc_segmented<SegmentSort::RadixLookup, true>);
+    bind_variant(m, "spgemm_block_esc_segmented_merge",
+                 spgemm_block_esc_segmented<SegmentSort::Merge, false>);
+    bind_variant(m, "spgemm_block_esc_segmented_merge_dispatch",
+                 spgemm_block_esc_segmented<SegmentSort::Merge, true>);
+    bind_variant(m, "spgemm_block_esc_merge_wide_keys",
+                 spgemm_block_esc<false, false>);
+    bind_variant(m, "spgemm_hash_esc", spgemm_hash_esc<true>);
+    bind_variant(m, "spgemm_hash_esc_wide_keys", spgemm_hash_esc<false>);
     bind_variant(m, "spgemm_cusparse", spgemm_cusparse);
 }

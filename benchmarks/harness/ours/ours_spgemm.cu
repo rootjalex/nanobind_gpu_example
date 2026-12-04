@@ -1,7 +1,12 @@
 // Times our SpGEMM variants on inputs written by benchmarks/spgemm.py, see
 // ../spgemm.h.
 //
-//   ours_spgemm <dir> --variant esc|cusparse
+//   ours_spgemm <dir> --variant <name>
+//
+// The variants are esc, esc_wide_keys, block_esc, block_esc_wide_keys,
+// block_esc_merge, hash_esc, hash_esc_wide_keys, cusparse, and
+// block_esc_segmented with an optional sort (_fused, _lookup or _merge) and
+// then an optional _dispatch.
 
 #include <cstring>
 #include <functional>
@@ -34,7 +39,35 @@ int main(int argc, char** argv) {
     const std::string name = argv[3];
     std::function<CSRMatrixOut(const CSRMatrix&, const CSRMatrix&)> variant;
     if (name == "esc") {
-        variant = spgemm_esc;
+        variant = spgemm_esc<true>;
+    } else if (name == "esc_wide_keys") {
+        variant = spgemm_esc<false>;
+    } else if (name == "block_esc") {
+        variant = spgemm_block_esc<true, true>;
+    } else if (name == "block_esc_wide_keys") {
+        variant = spgemm_block_esc<false, true>;
+    } else if (name == "block_esc_merge") {
+        variant = spgemm_block_esc<true, false>;
+    } else if (name == "block_esc_segmented") {
+        variant = spgemm_block_esc_segmented<SegmentSort::Radix, false>;
+    } else if (name == "block_esc_segmented_dispatch") {
+        variant = spgemm_block_esc_segmented<SegmentSort::Radix, true>;
+    } else if (name == "block_esc_segmented_fused") {
+        variant = spgemm_block_esc_segmented<SegmentSort::RadixFused, false>;
+    } else if (name == "block_esc_segmented_fused_dispatch") {
+        variant = spgemm_block_esc_segmented<SegmentSort::RadixFused, true>;
+    } else if (name == "block_esc_segmented_lookup") {
+        variant = spgemm_block_esc_segmented<SegmentSort::RadixLookup, false>;
+    } else if (name == "block_esc_segmented_lookup_dispatch") {
+        variant = spgemm_block_esc_segmented<SegmentSort::RadixLookup, true>;
+    } else if (name == "block_esc_segmented_merge") {
+        variant = spgemm_block_esc_segmented<SegmentSort::Merge, false>;
+    } else if (name == "block_esc_segmented_merge_dispatch") {
+        variant = spgemm_block_esc_segmented<SegmentSort::Merge, true>;
+    } else if (name == "hash_esc") {
+        variant = spgemm_hash_esc<true>;
+    } else if (name == "hash_esc_wide_keys") {
+        variant = spgemm_hash_esc<false>;
     } else if (name == "cusparse") {
         variant = spgemm_cusparse;
     } else {

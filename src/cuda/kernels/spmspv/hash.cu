@@ -14,10 +14,11 @@ struct Slot {
     float val;
 };
 
-// Slots of each table in shared memory
-const int32_t SMEM_SLOTS = 1024;
-// Each block adds this many products, so its table is at most half full
-const int32_t BLOCK_PRODUCTS = SMEM_SLOTS / 2;
+// Threads of a thread block of hash_kernel. Each has ROUNDS products.
+const int32_t HASH_THREADS = 64;
+const int32_t BLOCK_PRODUCTS = HASH_THREADS * ROUNDS;
+// Slots of each table in shared memory, so that it is at most half full
+const int32_t SMEM_SLOTS = 2 * BLOCK_PRODUCTS;
 
 using Hash = cuda::hash<int32_t, cuda::hash_algorithm::xxhash_32>;
 
@@ -56,8 +57,8 @@ struct DenseFlush {
     }
 };
 
-// Each block adds its products to a table in shared memory, then flushes
-// the table
+// Each block adds BLOCK_PRODUCTS consecutive products to a table in shared
+// memory, in rounds: see ROUNDS. It then flushes the table.
 template <typename Flush>
 __global__ void hash_kernel(CSCMatrix A, SparseVector x, const int32_t* T,
                             int32_t n, Flush flush) {
@@ -68,10 +69,20 @@ __global__ void hash_kernel(CSCMatrix A, SparseVector x, const int32_t* T,
     }
     __syncthreads();
 
-    const int32_t begin = blockIdx.x * BLOCK_PRODUCTS;
-    const int32_t end = min(begin + BLOCK_PRODUCTS, n);
-    for (int32_t t = begin + threadIdx.x; t < end; t += blockDim.x) {
-        const Product product = get_product(A, x, T, t);
+    const int32_t lane = threadIdx.x % warpSize;
+    const int32_t warp_begin =
+        blockIdx.x * BLOCK_PRODUCTS + (threadIdx.x - lane) * ROUNDS;
+    // The nonzero of x of the product of the round before
+    int32_t q = 0;
+    for (int32_t round = 0; round < ROUNDS; round++) {
+        const int32_t t = warp_begin + round * warpSize + lane;
+        const int32_t last_q = __shfl_sync(0xffffffff, q, warpSize - 1);
+        if (t >= n) {
+            continue;
+        }
+        q = round == 0 ? find_offset(T, x.nnz, t)
+                       : find_offset(T, x.nnz, last_q, t);
+        const Product product = get_product(A, x, T, q, t);
         table_add(smem, SMEM_SLOTS, product.i, product.v);
     }
     __syncthreads();
@@ -113,7 +124,7 @@ SparseVectorOut spmspv_hash(const CSCMatrix& A, const SparseVector& x) {
         cudaMemsetAsync(table.ptr, 0, n_slots * sizeof(Slot), DEFAULT_STREAM));
 
     const uint32_t n_blocks = (n + BLOCK_PRODUCTS - 1) / BLOCK_PRODUCTS;
-    hash_kernel<TableFlush><<<n_blocks, BLOCK_SIZE, 0, DEFAULT_STREAM>>>(
+    hash_kernel<TableFlush><<<n_blocks, HASH_THREADS, 0, DEFAULT_STREAM>>>(
         A, x, T.ptr, n, TableFlush{table.ptr, n_slots});
     CHECK_CUDA(cudaGetLastError());
 
@@ -152,7 +163,7 @@ SparseVectorOut spmspv_hash_dense(const CSCMatrix& A, const SparseVector& x) {
     CHECK_CUDA(cudaMemsetAsync(w.ptr, 0, A.m * sizeof(float), DEFAULT_STREAM));
 
     const uint32_t n_blocks = (n + BLOCK_PRODUCTS - 1) / BLOCK_PRODUCTS;
-    hash_kernel<DenseFlush><<<n_blocks, BLOCK_SIZE, 0, DEFAULT_STREAM>>>(
+    hash_kernel<DenseFlush><<<n_blocks, HASH_THREADS, 0, DEFAULT_STREAM>>>(
         A, x, T.ptr, n, DenseFlush{w.ptr});
     CHECK_CUDA(cudaGetLastError());
 

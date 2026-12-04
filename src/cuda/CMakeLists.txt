@@ -13,6 +13,7 @@ target_sources(
     kernels/compress.h
     kernels/free.cu
     kernels/free.h
+    kernels/block_reduce.h
     kernels/launch.h
     kernels/partition.cu
     kernels/partition.h
@@ -20,14 +21,19 @@ target_sources(
     kernels/pool.h
     kernels/utils.cu
     kernels/utils.h
+    kernels/spgemm/block_esc.cu
     kernels/spgemm/common.h
     kernels/spgemm/cusparse.cpp
     kernels/spgemm/esc.cu
+    kernels/spgemm/esc.h
+    kernels/spgemm/hash_esc.cu
     kernels/spgemm/spgemm.h
+    kernels/spmspv/block_esc.cu
     kernels/spmspv/common.h
     kernels/spmspv/cusparse.cpp
     kernels/spmspv/dense.cu
     kernels/spmspv/esc.cu
+    kernels/spmspv/esc.h
     kernels/spmspv/hash.cu
     kernels/spmspv/spmspv.h
 )

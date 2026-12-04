@@ -6,8 +6,21 @@ import torch
 
 IMPLS = {
     "esc": nanobind_gpu_example.spgemm_esc,
+    "esc_wide_keys": nanobind_gpu_example.spgemm_esc_wide_keys,
+    "block_esc": nanobind_gpu_example.spgemm_block_esc,
+    "block_esc_wide_keys": nanobind_gpu_example.spgemm_block_esc_wide_keys,
+    "block_esc_merge": nanobind_gpu_example.spgemm_block_esc_merge,
+    "block_esc_merge_wide_keys": nanobind_gpu_example.spgemm_block_esc_merge_wide_keys,
+    "hash_esc": nanobind_gpu_example.spgemm_hash_esc,
+    "hash_esc_wide_keys": nanobind_gpu_example.spgemm_hash_esc_wide_keys,
     "cusparse": nanobind_gpu_example.spgemm_cusparse,
 }
+# Block-ESC with each sort of segments, without and with the radix sort for
+# thread blocks with one row
+for _sort in ("", "_fused", "_lookup", "_merge"):
+    for _one_row in ("", "_dispatch"):
+        _name = f"block_esc_segmented{_sort}{_one_row}"
+        IMPLS[_name] = getattr(nanobind_gpu_example, f"spgemm_{_name}")
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -115,6 +128,121 @@ def test_spgemm_dense_rows_and_columns(impl: str):
     B = random_csr(2000, 2000, 0.002, seed=1).tolil()
     B[:, [3, 999]] = 1.0
     check(impl, A.tocsr(), B.tocsr())
+
+
+@pytest.mark.parametrize("impl", IMPLS)
+def test_spgemm_rows_of_all_sizes(impl: str):
+    """Rows of C with no product, a few products, and thousands of products."""
+    rng = np.random.default_rng(0)
+    A = random_csr(600, 400, 0.01, seed=0).tolil()
+    for i, count in enumerate([0, 1, 2, 31, 32, 33, 255, 256, 257, 400]):
+        A[10 * i, :] = 0
+        A[10 * i, rng.choice(400, count, replace=False)] = 1.0
+    B = random_csr(400, 500, 0.1, seed=1)
+    check(impl, A.tocsr(), B)
+
+
+@pytest.mark.parametrize("impl", IMPLS)
+def test_spgemm_one_column(impl: str):
+    """Every product of a row of C lands in the same column."""
+    A = random_csr(50, 3000, 0.5, seed=0)
+    B = scipy.sparse.csr_matrix(np.ones((3000, 1), dtype=np.float32))
+    check(impl, A, B)
+
+
+@pytest.mark.parametrize("impl", IMPLS)
+def test_spgemm_many_columns(impl: str):
+    """The column indices need more than 22 bits."""
+    A = random_csr(300, 2000, 0.05, seed=0)
+    B = random_csr(2000, 5_000_000, 2e-6, seed=1).tolil()
+    # Columns that many products of a row land in, at both ends
+    B[::2, [0, 4_999_999]] = 1.0
+    check(impl, A, B.tocsr())
+
+
+@pytest.mark.parametrize("impl", IMPLS)
+def test_spgemm_all_column_bits(impl: str):
+    """The last column has every bit of 22 set."""
+    n = 1 << 22
+    A = random_csr(300, 2000, 0.05, seed=0)
+    B = random_csr(2000, n, 2e-6, seed=1).tolil()
+    B[::2, [0, n - 1]] = 1.0
+    check(impl, A, B.tocsr())
+
+
+@pytest.mark.parametrize("impl", IMPLS)
+@pytest.mark.parametrize("n", [65536, 65537])
+def test_spgemm_column_types(impl: str, n: int):
+    """The columns fit in 16 bits, or need one more."""
+    A = random_csr(300, 2000, 0.05, seed=0)
+    B = random_csr(2000, n, 1e-4, seed=1).tolil()
+    B[::2, [0, 65535, n - 1]] = 1.0
+    check(impl, A, B.tocsr())
+
+
+@pytest.mark.parametrize("impl", IMPLS)
+@pytest.mark.parametrize(
+    "row_products",
+    [
+        [1023],
+        [1024],
+        [1025],
+        [3000],
+        [1, 1023],
+        [1023, 1],
+        [512, 512],
+        [600, 400, 30],
+        [1000, 2000, 72],
+        [1] * 1024,
+        [2] * 700,
+    ],
+)
+def test_spgemm_block_rows(impl: str, row_products: list[int]):
+    """Rows start and end at chosen offsets in thread blocks of 1,024 products."""
+    rng = np.random.default_rng(0)
+    l, n = 3200, 8
+    # Every row of B has one nonzero, so a row of A has one product per nonzero
+    B = scipy.sparse.csr_matrix(
+        (rng.uniform(0.5, 1.5, l), rng.integers(0, n, l), np.arange(l + 1)),
+        shape=(l, n),
+        dtype=np.float32,
+    )
+    indices = [np.sort(rng.choice(l, k, replace=False)) for k in row_products]
+    A = scipy.sparse.csr_matrix(
+        (
+            rng.uniform(0.5, 1.5, sum(row_products)),
+            np.concatenate(indices),
+            np.concatenate([[0], np.cumsum(row_products)]),
+        ),
+        shape=(len(row_products), l),
+        dtype=np.float32,
+    )
+    check(impl, A, B)
+
+
+@pytest.mark.parametrize("impl", IMPLS)
+@pytest.mark.parametrize("row_products", [[1024], [2500], [700, 700, 700], [1] * 2048])
+def test_spgemm_block_without_duplicates(impl: str, row_products: list[int]):
+    """No two products of a thread block of 1,024 products have the same column."""
+    rng = np.random.default_rng(0)
+    l = 3200
+    # Every row of B has one nonzero, each in another column
+    B = scipy.sparse.csr_matrix(
+        (rng.uniform(0.5, 1.5, l), rng.permutation(l), np.arange(l + 1)),
+        shape=(l, l),
+        dtype=np.float32,
+    )
+    indices = [np.sort(rng.choice(l, k, replace=False)) for k in row_products]
+    A = scipy.sparse.csr_matrix(
+        (
+            rng.uniform(0.5, 1.5, sum(row_products)),
+            np.concatenate(indices),
+            np.concatenate([[0], np.cumsum(row_products)]),
+        ),
+        shape=(len(row_products), l),
+        dtype=np.float32,
+    )
+    check(impl, A, B)
 
 
 @pytest.mark.parametrize("impl", IMPLS)

@@ -1,7 +1,10 @@
 // Times our SpMSpV variants on inputs written by benchmarks/spmspv.py, see
 // ../harness.h.
 //
-//   ours_spmspv <dir> --variant dense|esc|esc_min_bits|hash|hash_dense|cusparse
+//   ours_spmspv <dir> --variant <name>
+//
+// The variants are dense, esc, esc_min_bits, block_esc, block_esc_min_bits,
+// hash, hash_dense and cusparse.
 
 #include <cstring>
 #include <functional>
@@ -24,6 +27,11 @@ int main(int argc, char** argv) {
         const bool min_bits = name == "esc_min_bits";
         variant = [min_bits](const CSCMatrix& A, const SparseVector& x) {
             return spmspv_esc(A, x, min_bits);
+        };
+    } else if (name == "block_esc" || name == "block_esc_min_bits") {
+        const bool min_bits = name == "block_esc_min_bits";
+        variant = [min_bits](const CSCMatrix& A, const SparseVector& x) {
+            return spmspv_block_esc(A, x, min_bits);
         };
     } else if (name == "hash") {
         variant = spmspv_hash;

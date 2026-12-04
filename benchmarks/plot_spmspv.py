@@ -13,9 +13,16 @@ from matplotlib.ticker import FuncFormatter, LogLocator, NullFormatter
 COLORS = {
     "dense": "#88CCEE",
     "esc": "#CC6677",
+    "block_esc": "#3399DD",
+    "block_esc_wide_keys": "#DDAA33",
+    "esc_wide_keys": "#DDAA33",
+    "block_esc_merge": "#882255",
     "hash": "#999933",
     "hash_dense": "#EE7733",
+    "hash_esc": "#EE7733",
+    "hash_esc_wide_keys": "#DDAA33",
     "esc_full": "#882255",
+    "block_esc_full": "#DDAA33",
     "best": "#332288",
     "cusparse": "#117733",
     "graphblast": "#AA4499",
@@ -28,8 +35,14 @@ COLORS = {
 LABELS = {
     "dense": "Dense (Ours)",
     "esc": "ESC (Ours)",
+    "block_esc": "Block-ESC (Ours)",
+    "block_esc_wide_keys": "Block-ESC, wide keys (Ours)",
+    "esc_wide_keys": "ESC, wide keys (Ours)",
+    "block_esc_merge": "Block-ESC, merge sort (Ours)",
     "hash": "Hash (Ours)",
     "hash_dense": "Hash-Dense (Ours)",
+    "hash_esc": "Hash-ESC (Ours)",
+    "hash_esc_wide_keys": "Hash-ESC, wide keys (Ours)",
     "best": "Best of ours",
     "cusparse": "cuSPARSE",
     "graphblast": "GraphBLAST",
@@ -76,8 +89,12 @@ def load(path: pathlib.Path) -> dict[str, np.ndarray]:
     """Read the benchmark CSV as one array per column."""
     table = np.genfromtxt(path, delimiter=",", names=True, dtype=None, encoding="utf-8")
     data = {name: table[name] for name in table.dtype.names}
-    # ESC sorts on the bits needed for m rows unless stated otherwise
+    # ESC and Block-ESC sort on the bits needed for m rows unless stated
+    # otherwise
     columns = {"esc_full": "esc_ms", "esc": "esc_min_bits_ms"}
+    columns.update(
+        {"block_esc_full": "block_esc_ms", "block_esc": "block_esc_min_bits_ms"}
+    )
     columns.update({name: f"{name}_ms" for name in ("dense", "hash", "cusparse")})
     columns["hash_dense"] = "hash_dense_ms"
     columns.update({name: f"{name}_ms" for name in ["graphblast", *LAY]})
@@ -95,8 +112,8 @@ def load(path: pathlib.Path) -> dict[str, np.ndarray]:
 
 
 def variants(data) -> list[str]:
-    """Our variants that the benchmark ran, apart from the 32-bit ESC."""
-    names = ["dense", "esc", "hash", "hash_dense"]
+    """Our variants that the benchmark ran, apart from the 32-bit sorts."""
+    names = ["dense", "esc", "block_esc", "hash", "hash_dense"]
     return [name for name in names if name in data]
 
 
@@ -221,6 +238,83 @@ def figures(data, series: list[str], stem: pathlib.Path, labels=LABELS):
         text = summary(data, ok, failed, series, labels)
         pathlib.Path(f"{stem}_{kind}.txt").write_text(text)
         print(f"wrote {stem}_{kind}.pdf, .png and .txt")
+
+
+def speedup_figure(
+    data, rows, ours: str, others: list[str], stem: pathlib.Path, labels=LABELS
+):
+    """Speedup of ours over each other series, against the number of products.
+
+    Only for the inputs in rows.
+    """
+    lines = [f"speedup of {labels[ours]}, on the inputs where both ran"]
+    speedups = {}
+    products = {}
+    for other in others:
+        ok = rows & ~np.isnan(data[ours]) & ~np.isnan(data[other])
+        if not ok.any():
+            continue
+        speedups[other] = data[other][ok] / data[ours][ok]
+        products[other] = data["products"][ok]
+        faster = int((speedups[other] > 1).sum())
+        lines.append(f"  over {labels[other]}: {stats(speedups[other])}")
+        lines.append(f"    faster on {faster} of {ok.sum()}")
+    if not speedups:
+        return
+
+    fig, ax = plt.subplots(figsize=(5.5, 3.0))
+    for other, values in speedups.items():
+        ax.scatter(
+            products[other],
+            values,
+            color=COLORS[other],
+            s=5,
+            linewidths=0,
+            alpha=0.8,
+            label=labels[other],
+        )
+    ax.axhline(1, color="black", linewidth=0.8)
+    ax.set_xscale("log")
+    # A linear axis, unless the speedups are too far apart to read on one
+    values = np.concatenate(list(speedups.values()))
+    if values.max() / values.min() > 10:
+        ax.set_yscale("log")
+        label_log_axis(ax.yaxis, *ax.get_ylim())
+    ax.set_xlabel("Partial products")
+    ax.set_ylabel("Speedup")
+    ax.grid(True, color="#DDDDDD", linewidth=0.6)
+    ax.set_axisbelow(True)
+    # One series needs no legend: the caption says what the speedup is over
+    if len(speedups) > 1:
+        # Above the axes, so that no point is hidden
+        ax.legend(
+            loc="lower center",
+            bbox_to_anchor=(0.5, 1.0),
+            ncol=len(speedups),
+            fontsize=8,
+            frameon=False,
+            markerscale=2,
+        )
+    fig.tight_layout()
+    for suffix in (".pdf", ".png"):
+        fig.savefig(f"{stem}{suffix}", dpi=200)
+    plt.close(fig)
+
+    names = [ours, *others]
+    lines += ["", *failures({name: data[name][rows] for name in names}, labels)]
+    pathlib.Path(f"{stem}.txt").write_text("\n".join(lines) + "\n")
+    print(f"wrote {stem}.pdf, .png and .txt")
+
+
+def ablation(data, ours: str, other: str, stem: pathlib.Path, labels=LABELS):
+    """Plots of ours against the same variant without one optimization.
+
+    Per kind of vector, <stem>_<kind> has the runtimes and
+    <stem>_speedup_<kind> has the speedup of ours.
+    """
+    figures(data, [ours, other], stem, labels)
+    for kind, rows in vector_groups(data).items():
+        speedup_figure(data, rows, ours, [other], f"{stem}_speedup_{kind}", labels)
 
 
 def bar_figure(values: dict, names, ylabel: str, log: bool, line, labels, path):
@@ -423,12 +517,27 @@ def main():
     figures(data, ["best", "cusparse"], args.out / "spmspv_vs_cusparse")
     figures(data, ["dense", "cusparse"], args.out / "spmspv_dense_vs_cusparse")
     figures(data, ["esc", "cusparse"], args.out / "spmspv_esc_vs_cusparse")
-    figures(
+    # The sort on the bits needed for the rows of the matrix, against the
+    # sort on 32 bits
+    ablation(
         data,
-        ["esc", "esc_full"],
+        "esc",
+        "esc_full",
         args.out / "spmspv_esc_bits",
         labels={"esc": "ESC (min bits)", "esc_full": "ESC (32 bits)"},
     )
+    if "block_esc" in data:
+        figures(data, ["esc", "block_esc"], args.out / "spmspv_block_esc_vs_esc")
+        ablation(
+            data,
+            "block_esc",
+            "block_esc_full",
+            args.out / "spmspv_block_esc_bits",
+            labels={
+                "block_esc": "Block-ESC (min bits)",
+                "block_esc_full": "Block-ESC (32 bits)",
+            },
+        )
     if "graphblast" in data:
         figures(data, ["esc", "graphblast"], args.out / "spmspv_vs_graphblast")
     if "lay_atomic_merge" in data:

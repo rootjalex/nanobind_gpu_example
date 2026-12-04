@@ -62,6 +62,25 @@ void bind_variant(nb::module_& m, const char* name,
         "x_crd"_a.noconvert(), "x_val"_a.noconvert(), "m"_a, doc);
 }
 
+// Binds a variant with the signature (A, x, min_bits) -> z
+void bind_variant(nb::module_& m, const char* name,
+                  SparseVectorOut (*variant)(const CSCMatrix&,
+                                             const SparseVector&, bool)) {
+    m.def(
+        name,
+        [variant](
+            const GPUVector<int32_t>& A_pos, const GPUVector<int32_t>& A_crd,
+            const GPUVector<float>& A_val, const GPUVector<int32_t>& x_crd,
+            const GPUVector<float>& x_val, int32_t m, bool min_bits) {
+            return make_result(variant(make_csc(A_pos, A_crd, A_val, m),
+                                       make_sparse_vector(x_crd, x_val),
+                                       min_bits));
+        },
+        "A_pos"_a.noconvert(), "A_crd"_a.noconvert(), "A_val"_a.noconvert(),
+        "x_crd"_a.noconvert(), "x_val"_a.noconvert(), "m"_a,
+        "min_bits"_a = false, doc);
+}
+
 }  // namespace
 
 void bind_spmspv(nb::module_& m) {
@@ -69,19 +88,8 @@ void bind_spmspv(nb::module_& m) {
     bind_variant(m, "spmspv_hash", spmspv_hash);
     bind_variant(m, "spmspv_hash_dense", spmspv_hash_dense);
     bind_variant(m, "spmspv_cusparse", spmspv_cusparse);
-
-    m.def(
-        "spmspv_esc",
-        [](const GPUVector<int32_t>& A_pos, const GPUVector<int32_t>& A_crd,
-           const GPUVector<float>& A_val, const GPUVector<int32_t>& x_crd,
-           const GPUVector<float>& x_val, int32_t m, bool min_bits) {
-            return make_result(spmspv_esc(make_csc(A_pos, A_crd, A_val, m),
-                                          make_sparse_vector(x_crd, x_val),
-                                          min_bits));
-        },
-        "A_pos"_a.noconvert(), "A_crd"_a.noconvert(), "A_val"_a.noconvert(),
-        "x_crd"_a.noconvert(), "x_val"_a.noconvert(), "m"_a,
-        "min_bits"_a = false, doc);
+    bind_variant(m, "spmspv_esc", spmspv_esc);
+    bind_variant(m, "spmspv_block_esc", spmspv_block_esc);
 
     m.def("free_unused_memory", gpu_free_unused,
           "Returns GPU buffers cached by the extension to CUDA");

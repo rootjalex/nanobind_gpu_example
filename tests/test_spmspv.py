@@ -8,6 +8,10 @@ IMPLS = {
     "dense": nanobind_gpu_example.spmspv_dense,
     "esc": nanobind_gpu_example.spmspv_esc,
     "esc_min_bits": lambda *args: nanobind_gpu_example.spmspv_esc(*args, min_bits=True),
+    "block_esc": nanobind_gpu_example.spmspv_block_esc,
+    "block_esc_min_bits": lambda *args: nanobind_gpu_example.spmspv_block_esc(
+        *args, min_bits=True
+    ),
     "hash": nanobind_gpu_example.spmspv_hash,
     "hash_dense": nanobind_gpu_example.spmspv_hash_dense,
     "cusparse": nanobind_gpu_example.spmspv_cusparse,
@@ -141,6 +145,27 @@ def test_spmspv_skewed_columns(impl: str):
     x_crd[-1] = 1999
     x_crd = np.unique(np.append(x_crd, 1500)).astype(np.int32)
     x_val = np.resize(x_val, len(x_crd))
+    check(impl, A, x_crd, x_val)
+
+
+@pytest.mark.parametrize("impl", IMPLS)
+@pytest.mark.parametrize("x_nnz", [15, 16, 17, 32, 33])
+def test_spmspv_full_blocks(impl: str, x_nnz: int):
+    """The products fill thread blocks of 1,024 products, or nearly."""
+    # Every column has 64 nonzeros
+    A = random_csc(64, 40, 1.0, seed=0)
+    x_crd, x_val = random_sparse_vector(40, x_nnz, seed=1)
+    check(impl, A, x_crd, x_val)
+
+
+@pytest.mark.parametrize("impl", IMPLS)
+@pytest.mark.parametrize("m", [65536, 65537])
+def test_spmspv_row_types(impl: str, m: int):
+    """The rows fit in 16 bits, or need one more."""
+    A = random_csc(m, 500, 0.001, seed=0).tolil()
+    A[[0, 65535, m - 1], ::2] = 1.0
+    A = A.tocsc()
+    x_crd, x_val = random_sparse_vector(500, 200, seed=1)
     check(impl, A, x_crd, x_val)
 
 
