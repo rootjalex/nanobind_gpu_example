@@ -13,6 +13,10 @@ IMPLS = {
     "block_esc_merge_wide_keys": nanobind_gpu_example.spgemm_block_esc_merge_wide_keys,
     "hash_esc": nanobind_gpu_example.spgemm_hash_esc,
     "hash_esc_wide_keys": nanobind_gpu_example.spgemm_hash_esc_wide_keys,
+    "adaptive_esc": nanobind_gpu_example.spgemm_adaptive_esc,
+    "adaptive_esc_wide_keys": nanobind_gpu_example.spgemm_adaptive_esc_wide_keys,
+    "adaptive_esc_merged": nanobind_gpu_example.spgemm_adaptive_esc_merged,
+    "adaptive_esc_merged_wide_keys": nanobind_gpu_example.spgemm_adaptive_esc_merged_wide_keys,
     "cusparse": nanobind_gpu_example.spgemm_cusparse,
 }
 # Block-ESC with each sort of segments, without and with the radix sort for
@@ -195,6 +199,10 @@ def test_spgemm_column_types(impl: str, n: int):
         [1000, 2000, 72],
         [1] * 1024,
         [2] * 700,
+        [1500, 1500],
+        [1500, 0, 0, 1500],
+        [1030, 1018, 2048],
+        [2048, 0, 1024, 1500, 500],
     ],
 )
 def test_spgemm_block_rows(impl: str, row_products: list[int]):
@@ -221,7 +229,9 @@ def test_spgemm_block_rows(impl: str, row_products: list[int]):
 
 
 @pytest.mark.parametrize("impl", IMPLS)
-@pytest.mark.parametrize("row_products", [[1024], [2500], [700, 700, 700], [1] * 2048])
+@pytest.mark.parametrize(
+    "row_products", [[1024], [2500], [700, 700, 700], [1] * 2048, [1500, 1500]]
+)
 def test_spgemm_block_without_duplicates(impl: str, row_products: list[int]):
     """No two products of a thread block of 1,024 products have the same column."""
     rng = np.random.default_rng(0)

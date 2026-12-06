@@ -27,6 +27,7 @@ target_sources(
     kernels/spgemm/esc.cu
     kernels/spgemm/esc.h
     kernels/spgemm/hash_esc.cu
+    kernels/spgemm/adaptive_esc.cu
     kernels/spgemm/spgemm.h
     kernels/spmspv/block_esc.cu
     kernels/spmspv/common.h

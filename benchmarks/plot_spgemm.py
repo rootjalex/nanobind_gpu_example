@@ -13,7 +13,7 @@ from plot_spmspv import LABELS, failures, matrix_class, scatter, summary
 # Thread blocks in Nacho's own benchmarks
 NACHO_BLOCKS = 256
 # Our variants
-OURS = ["esc", "block_esc", "hash_esc"]
+OURS = ["esc", "block_esc", "hash_esc", "adaptive_esc"]
 
 
 def load(paths: list[pathlib.Path]) -> dict[str, np.ndarray]:
@@ -40,6 +40,8 @@ def load(paths: list[pathlib.Path]) -> dict[str, np.ndarray]:
         "block_esc_merge",
         "hash_esc",
         "hash_esc_wide_keys",
+        "adaptive_esc",
+        "adaptive_esc_merged",
         "cusparse",
     ):
         data[name] = times(f"{name}_ms")
@@ -121,6 +123,18 @@ def main():
         "block_esc_merge",
         args.out / "spgemm_block_esc_sort",
     )
+    # The thread blocks that hash and the ones that sort as two kernels,
+    # against one kernel with both
+    versus(
+        data,
+        "adaptive_esc",
+        "adaptive_esc_merged",
+        args.out / "spgemm_adaptive_esc_kernels",
+    )
+    # The thread blocks that choose, against the ones that all sort or all
+    # hash
+    for name in ("block_esc", "hash_esc"):
+        versus(data, "adaptive_esc", name, args.out / f"spgemm_adaptive_esc_vs_{name}")
     versus(data, "best", "cusparse", args.out / "spgemm_vs_cusparse")
     speedup_figure(data, "best", ["cusparse", "nacho"], args.out / "spgemm_speedup")
     for name in ours:

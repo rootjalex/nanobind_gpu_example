@@ -4,9 +4,9 @@
 //   ours_spgemm <dir> --variant <name>
 //
 // The variants are esc, esc_wide_keys, block_esc, block_esc_wide_keys,
-// block_esc_merge, hash_esc, hash_esc_wide_keys, cusparse, and
-// block_esc_segmented with an optional sort (_fused, _lookup or _merge) and
-// then an optional _dispatch.
+// block_esc_merge, hash_esc, hash_esc_wide_keys, adaptive_esc,
+// adaptive_esc_merged, cusparse, and block_esc_segmented with an optional
+// sort (_fused, _lookup or _merge) and then an optional _dispatch.
 
 #include <cstring>
 #include <functional>
@@ -68,6 +68,10 @@ int main(int argc, char** argv) {
         variant = spgemm_hash_esc<true>;
     } else if (name == "hash_esc_wide_keys") {
         variant = spgemm_hash_esc<false>;
+    } else if (name == "adaptive_esc") {
+        variant = spgemm_adaptive_esc<false, true>;
+    } else if (name == "adaptive_esc_merged") {
+        variant = spgemm_adaptive_esc<true, true>;
     } else if (name == "cusparse") {
         variant = spgemm_cusparse;
     } else {

@@ -26,6 +26,8 @@ SYSTEMS = {
     "block_esc_merge": "ours_spgemm --variant block_esc_merge",
     "hash_esc": "ours_spgemm --variant hash_esc",
     "hash_esc_wide_keys": "ours_spgemm --variant hash_esc_wide_keys",
+    "adaptive_esc": "ours_spgemm --variant adaptive_esc",
+    "adaptive_esc_merged": "ours_spgemm --variant adaptive_esc_merged",
     "cusparse": "ours_spgemm --variant cusparse",
     "nacho_256": "nacho_spgemm --blocks 256",
     "nacho_1024": "nacho_spgemm --blocks 1024",

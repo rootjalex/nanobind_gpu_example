@@ -59,6 +59,7 @@ add_executable(
     ${KERNELS}/spgemm/cusparse.cpp
     ${KERNELS}/spgemm/esc.cu
     ${KERNELS}/spgemm/hash_esc.cu
+    ${KERNELS}/spgemm/adaptive_esc.cu
 )
 target_include_directories(ours_spgemm PRIVATE ${REPO}/src/cuda)
 target_link_libraries(ours_spgemm PRIVATE CCCL::CCCL CUDA::cudart CUDA::cusparse)

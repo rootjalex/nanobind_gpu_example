@@ -88,5 +88,12 @@ void bind_spgemm(nb::module_& m) {
                  spgemm_block_esc<false, false>);
     bind_variant(m, "spgemm_hash_esc", spgemm_hash_esc<true>);
     bind_variant(m, "spgemm_hash_esc_wide_keys", spgemm_hash_esc<false>);
+    bind_variant(m, "spgemm_adaptive_esc", spgemm_adaptive_esc<false, true>);
+    bind_variant(m, "spgemm_adaptive_esc_wide_keys",
+                 spgemm_adaptive_esc<false, false>);
+    bind_variant(m, "spgemm_adaptive_esc_merged",
+                 spgemm_adaptive_esc<true, true>);
+    bind_variant(m, "spgemm_adaptive_esc_merged_wide_keys",
+                 spgemm_adaptive_esc<true, false>);
     bind_variant(m, "spgemm_cusparse", spgemm_cusparse);
 }

@@ -17,6 +17,11 @@
 const int32_t REDUCE_THREADS = 128;
 const int32_t BLOCK_PRODUCTS = REDUCE_THREADS * ROUNDS;
 
+// Number of thread blocks for n products
+__host__ __device__ inline int32_t num_product_blocks(int32_t n) {
+    return (n + BLOCK_PRODUCTS - 1) / BLOCK_PRODUCTS;
+}
+
 // A run is the products of a thread block with the same key. This is the
 // number of runs that start in a range of products, and the sum of the last
 // run in the range.

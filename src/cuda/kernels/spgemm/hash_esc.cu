@@ -1,24 +1,12 @@
-#include <cuda/functional>
-
 #include "esc.h"
-#include "kernels/block_reduce.h"
+#include "hash_table.h"
 
 using namespace spgemm;
 
 namespace {
 
-// A thread block of hash_kernel has more threads than one of a kernel that
-// sorts, with fewer products each: the tables in shared memory limit the
-// thread blocks that run at a time, so a thread block with more threads
-// keeps more threads running.
-const int32_t HASH_THREADS = 256;
+// Products of each thread of hash_kernel
 const int32_t HASH_ROUNDS = BLOCK_PRODUCTS / HASH_THREADS;
-
-// Slots of the hash table of a thread block, so that it is at most 2/3 full
-const int32_t TABLE_SLOTS = BLOCK_PRODUCTS + BLOCK_PRODUCTS / 2;
-
-template <typename Key>
-using Hash = cuda::hash<Key, cuda::hash_algorithm::xxhash_32>;
 
 // One count per slot of a thread block. A count is at most BLOCK_PRODUCTS,
 // so a word holds two counts of 16 bits, which halves the shared memory.
@@ -53,8 +41,8 @@ struct Counts {
 //
 // The key of a product is the offset in the thread block of the first product
 // of its row, then its column in the low col_bits bits, as in Block-ESC. Key
-// is an unsigned integer that atomicCAS takes, with more bits than a key.
-// Col is the type of the columns of the reduced products, as in esc.h.
+// is the type of the keys of the table, see Table. Col is the type of the
+// columns of the reduced products, as in esc.h.
 //
 // The products of a row are consecutive slots of the block in cols and vals,
 // and the reduced products of the row are written to the first of them, in
@@ -66,17 +54,12 @@ __global__ void hash_kernel(CSRMatrix A, CSRMatrix B, const int32_t* T,
                             const int32_t* R, int32_t n, int col_bits,
                             Col* cols, float* vals, uint32_t* masks,
                             int32_t* counts) {
-    // The table. A slot holds a key + 1, so a zeroed table is empty.
-    __shared__ Key table_keys[TABLE_SLOTS];
-    __shared__ float table_vals[TABLE_SLOTS];
+    __shared__ Table<Key> table;
     // The number of reduced products of each row, at the offset in the block
     // of the first product of the row
     __shared__ Counts row_counts;
 
-    for (int32_t slot = threadIdx.x; slot < TABLE_SLOTS; slot += blockDim.x) {
-        table_keys[slot] = 0;
-        table_vals[slot] = 0;
-    }
+    table.clear();
     for (int32_t w = threadIdx.x; w < BLOCK_PRODUCTS / 2; w += blockDim.x) {
         row_counts.words[w] = 0;
     }
@@ -114,25 +97,10 @@ __global__ void hash_kernel(CSRMatrix A, CSRMatrix B, const int32_t* T,
         const int32_t row = cuda::std::max(R[i], block_begin) - block_begin;
         rows[round] = row;
         const Key key = static_cast<Key>(row) << col_bits | product.k;
-
-        // Find the slot of the key, or take the first empty one
-        int32_t slot = Hash<Key>{}(key) % TABLE_SLOTS;
-        while (true) {
-            Key found = table_keys[slot];
-            if (found == 0) {
-                found = atomicCAS(&table_keys[slot], Key{0}, key + 1);
-                if (found == 0) {
-                    // A new reduced product of the row
-                    row_counts.add(row);
-                    break;
-                }
-            }
-            if (found == key + 1) {
-                break;
-            }
-            slot = slot + 1 == TABLE_SLOTS ? 0 : slot + 1;
+        // A new key is a new reduced product of the row
+        if (table.add(key, product.v)) {
+            row_counts.add(row);
         }
-        atomicAdd(&table_vals[slot], product.v);
     }
     __syncthreads();
 
@@ -153,12 +121,12 @@ __global__ void hash_kernel(CSRMatrix A, CSRMatrix B, const int32_t* T,
     // Write the reduced products. Each takes the last free slot of its row.
     const Key col_mask = (Key{1} << col_bits) - 1;
     for (int32_t slot = threadIdx.x; slot < TABLE_SLOTS; slot += blockDim.x) {
-        if (table_keys[slot] != 0) {
-            const Key key = table_keys[slot] - 1;
+        if (table.keys[slot] != 0) {
+            const Key key = table.keys[slot] - 1;
             const int32_t row = static_cast<int32_t>(key >> col_bits);
             const int32_t o = block_begin + row + row_counts.take(row) - 1;
             cols[o] = static_cast<Col>(key & col_mask);
-            vals[o] = table_vals[slot];
+            vals[o] = table.sums[slot];
         }
     }
 }
@@ -199,7 +167,7 @@ CSRMatrixOut hash_esc(const CSRMatrix& A, const CSRMatrix& B, const int32_t* T,
     row_products(A, T, R.ptr);
 
     // Expand and reduce in each thread block
-    const int32_t n_blocks = (n + BLOCK_PRODUCTS - 1) / BLOCK_PRODUCTS;
+    const int32_t n_blocks = num_product_blocks(n);
     Buffer<Col> block_cols(n);
     Buffer<float> block_vals(n);
     Buffer<uint32_t> masks(num_warps(n) + 1);
@@ -248,10 +216,14 @@ CSRMatrixOut spgemm_hash_esc(const CSRMatrix& A, const CSRMatrix& B) {
     // an int32_t.
     const int col_bits = index_bits(NarrowKeys ? B.n : INT32_MAX);
     const int key_bits = index_bits(BLOCK_PRODUCTS) + col_bits;
+    // A slot of a table holds a key + 1, which needs a type with more bits
+    // than a key
+    if (key_bits < 16) {
+        return hash_esc<uint16_t, uint16_t>(A, B, T.ptr, n, col_bits);
+    }
     if (NarrowKeys && fits_uint16(B.n)) {
         return hash_esc<uint32_t, uint16_t>(A, B, T.ptr, n, col_bits);
     }
-    // A slot holds a key + 1
     if (key_bits < 32) {
         return hash_esc<uint32_t, int32_t>(A, B, T.ptr, n, col_bits);
     }
