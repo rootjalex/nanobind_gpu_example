@@ -1,5 +1,5 @@
-#include "esc.h"
 #include "hash_table.h"
+#include "sort_reduce.h"
 
 using namespace spgemm;
 
@@ -49,12 +49,12 @@ struct Counts {
 // any order. So the reduced products are in row order, and the columns of a
 // row are in no order. masks and counts are of the slots that hold a reduced
 // product, as in Ranks.
-template <typename Key, typename Col>
-__global__ void hash_kernel(CSRMatrix A, CSRMatrix B, const int32_t* T,
-                            const int32_t* R, int32_t n, int col_bits,
-                            Col* cols, float* vals, uint32_t* masks,
-                            int32_t* counts) {
-    __shared__ Table<Key> table;
+template <typename Key, typename Col, typename Val>
+__global__ void hash_kernel(CSRMatrix<Val> A, CSRMatrix<Val> B,
+                            const int32_t* T, const int32_t* R, int32_t n,
+                            int col_bits, Col* cols, Val* vals,
+                            uint32_t* masks, int32_t* counts) {
+    __shared__ Table<Key, Val> table;
     // The number of reduced products of each row, at the offset in the block
     // of the first product of the row
     __shared__ Counts row_counts;
@@ -93,7 +93,7 @@ __global__ void hash_kernel(CSRMatrix A, CSRMatrix B, const int32_t* T,
             jp = find_offset(T, A.nnz, last_jp, t);
             i = find_offset(R, A.m, last_i, t);
         }
-        const Product product = get_product(A, B, T, jp, t);
+        const Product<Val> product = get_product(A, B, T, jp, t);
         const int32_t row = cuda::std::max(R[i], block_begin) - block_begin;
         rows[round] = row;
         const Key key = static_cast<Key>(row) << col_bits | product.k;
@@ -133,10 +133,10 @@ __global__ void hash_kernel(CSRMatrix A, CSRMatrix B, const int32_t* T,
 
 // Copies the n_reduced reduced products from the slots of hash_kernel, in
 // order, in rounds: see ROUNDS. ranks are of the n_warps warps of slots.
-template <typename Col>
+template <typename Col, typename Val>
 __global__ void compact_kernel(Ranks ranks, int32_t n_warps,
-                               const Col* block_cols, const float* block_vals,
-                               int32_t n_reduced, Col* cols, float* vals) {
+                               const Col* block_cols, const Val* block_vals,
+                               int32_t n_reduced, Col* cols, Val* vals) {
     const int32_t thread = blockIdx.x * blockDim.x + threadIdx.x;
     const int32_t lane = thread % warpSize;
     const int32_t warp_begin = (thread - lane) * ROUNDS;
@@ -160,19 +160,21 @@ __global__ void compact_kernel(Ranks ranks, int32_t n_warps,
 
 // Hash-ESC on n products, with the keys of the hash tables as Key and the
 // columns of the reduced products as Col. The columns have col_bits bits.
-template <typename Key, typename Col>
-CSRMatrixOut hash_esc(const CSRMatrix& A, const CSRMatrix& B, const int32_t* T,
-                      int32_t n, int col_bits) {
+// With SortReduce, the sort and the compression of the reduced products are
+// one step, see sort_reduce.h.
+template <typename Key, typename Col, bool SortReduce, typename Val>
+CSRMatrixOut<Val> hash_esc(const CSRMatrix<Val>& A, const CSRMatrix<Val>& B,
+                           const int32_t* T, int32_t n, int col_bits) {
     Buffer<int32_t> R(A.m + 1);
     row_products(A, T, R.ptr);
 
     // Expand and reduce in each thread block
     const int32_t n_blocks = num_product_blocks(n);
     Buffer<Col> block_cols(n);
-    Buffer<float> block_vals(n);
+    Buffer<Val> block_vals(n);
     Buffer<uint32_t> masks(num_warps(n) + 1);
     Buffer<int32_t> offsets(num_warps(n) + 1);
-    hash_kernel<Key, Col><<<n_blocks, HASH_THREADS, 0, DEFAULT_STREAM>>>(
+    hash_kernel<Key, Col, Val><<<n_blocks, HASH_THREADS, 0, DEFAULT_STREAM>>>(
         A, B, T, R.ptr, n, col_bits, block_cols.ptr, block_vals.ptr, masks.ptr,
         offsets.ptr);
     CHECK_CUDA(cudaGetLastError());
@@ -187,25 +189,29 @@ CSRMatrixOut hash_esc(const CSRMatrix& A, const CSRMatrix& B, const int32_t* T,
         R.ptr, ranks, A.m, reduced_R.ptr);
     CHECK_CUDA(cudaGetLastError());
     Buffer<Col> cols(n_reduced);
-    Buffer<float> vals(n_reduced);
-    compact_kernel<Col>
+    Buffer<Val> vals(n_reduced);
+    compact_kernel<Col, Val>
         <<<num_round_blocks(n_reduced), BLOCK_SIZE, 0, DEFAULT_STREAM>>>(
             ranks, num_warps(n), block_cols.ptr, block_vals.ptr, n_reduced,
             cols.ptr, vals.ptr);
     CHECK_CUDA(cudaGetLastError());
 
     // ESC on the reduced products
-    return sort_compress(cols, vals, n_reduced, A.m, reduced_R.ptr);
+    if constexpr (SortReduce) {
+        return sort_reduce_compress(cols, vals, n_reduced, A.m, reduced_R.ptr,
+                                    col_bits);
+    } else {
+        return sort_compress(cols, vals, n_reduced, A.m, reduced_R.ptr);
+    }
 }
 
-}  // namespace
-
-template <bool NarrowKeys>
-CSRMatrixOut spgemm_hash_esc(const CSRMatrix& A, const CSRMatrix& B) {
+template <typename Val, bool NarrowKeys, bool SortReduce>
+CSRMatrixOut<Val> hash_esc_variant(const CSRMatrix<Val>& A,
+                                   const CSRMatrix<Val>& B) {
     Buffer<int32_t> T(A.nnz + 1);
     const int32_t n = partition(A, B, T.ptr);
     if (n == 0) {
-        return no_products(A.m);
+        return no_products<Val>(A.m);
     }
     // Product indices are int32_t
     if (n > INT32_MAX - BLOCK_PRODUCTS) {
@@ -219,17 +225,45 @@ CSRMatrixOut spgemm_hash_esc(const CSRMatrix& A, const CSRMatrix& B) {
     // A slot of a table holds a key + 1, which needs a type with more bits
     // than a key
     if (key_bits < 16) {
-        return hash_esc<uint16_t, uint16_t>(A, B, T.ptr, n, col_bits);
+        return hash_esc<uint16_t, uint16_t, SortReduce>(A, B, T.ptr, n,
+                                                        col_bits);
     }
     if (NarrowKeys && fits_uint16(B.n)) {
-        return hash_esc<uint32_t, uint16_t>(A, B, T.ptr, n, col_bits);
+        return hash_esc<uint32_t, uint16_t, SortReduce>(A, B, T.ptr, n,
+                                                        col_bits);
     }
     if (key_bits < 32) {
-        return hash_esc<uint32_t, int32_t>(A, B, T.ptr, n, col_bits);
+        return hash_esc<uint32_t, int32_t, SortReduce>(A, B, T.ptr, n,
+                                                       col_bits);
     }
-    return hash_esc<unsigned long long, int32_t>(A, B, T.ptr, n, col_bits);
+    return hash_esc<unsigned long long, int32_t, SortReduce>(A, B, T.ptr, n,
+                                                             col_bits);
 }
 
-template CSRMatrixOut spgemm_hash_esc<true>(const CSRMatrix&, const CSRMatrix&);
-template CSRMatrixOut spgemm_hash_esc<false>(const CSRMatrix&,
-                                             const CSRMatrix&);
+}  // namespace
+
+template <typename Val, bool NarrowKeys>
+CSRMatrixOut<Val> spgemm_hash_esc(const CSRMatrix<Val>& A,
+                                  const CSRMatrix<Val>& B) {
+    return hash_esc_variant<Val, NarrowKeys, false>(A, B);
+}
+
+template <typename Val>
+CSRMatrixOut<Val> spgemm_hash_esc_sort_reduce(const CSRMatrix<Val>& A,
+                                              const CSRMatrix<Val>& B) {
+    return hash_esc_variant<Val, true, true>(A, B);
+}
+
+// The variants for float and for double
+template CSRMatrixOut<float> spgemm_hash_esc<float, true>(
+    const CSRMatrix<float>&, const CSRMatrix<float>&);
+template CSRMatrixOut<float> spgemm_hash_esc<float, false>(
+    const CSRMatrix<float>&, const CSRMatrix<float>&);
+template CSRMatrixOut<double> spgemm_hash_esc<double, true>(
+    const CSRMatrix<double>&, const CSRMatrix<double>&);
+template CSRMatrixOut<double> spgemm_hash_esc<double, false>(
+    const CSRMatrix<double>&, const CSRMatrix<double>&);
+template CSRMatrixOut<float> spgemm_hash_esc_sort_reduce<float>(
+    const CSRMatrix<float>&, const CSRMatrix<float>&);
+template CSRMatrixOut<double> spgemm_hash_esc_sort_reduce<double>(
+    const CSRMatrix<double>&, const CSRMatrix<double>&);

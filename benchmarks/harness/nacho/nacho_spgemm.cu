@@ -5,7 +5,8 @@
 //   nacho_spgemm <dir> --blocks <number of thread blocks>
 //
 // The kernels run with that many blocks of THREADS threads. Nacho's own
-// benchmarks use 256 blocks.
+// benchmarks use 256 blocks. The generated SpGEMM computes in single
+// precision, f32.
 
 #include <cstdlib>
 #include <cstring>
@@ -41,8 +42,8 @@ int main(int argc, char** argv) {
     uint64_t threshold = UINT64_MAX;
     cudaMemPoolSetAttribute(pool, cudaMemPoolAttrReleaseThreshold, &threshold);
 
-    const harness::CSR host_A = harness::read_csr(dir + "/A.bin");
-    const harness::CSR host_B = harness::read_csr(dir + "/B.bin");
+    const auto host_A = harness::read_csr<float>(dir + "/A.bin");
+    const auto host_B = harness::read_csr<float>(dir + "/B.bin");
     const spgemm::a_tensor_format<int32_t, float> A{
         host_A.m,
         host_A.n,
@@ -68,7 +69,7 @@ int main(int argc, char** argv) {
         },
         [&]() {
             const Output C = spgemm::spgemm_gpu_i32_f32(A, B, blocks, THREADS);
-            harness::CSRResult result;
+            harness::CSRResult<float> result;
             result.pos = harness::to_host(C.dim_k_offsets, host_A.m + 1);
             result.crd = harness::to_host(C.dim_k_indices, C.dim_k_length);
             result.val = harness::to_host(C.values, C.dim_k_length);

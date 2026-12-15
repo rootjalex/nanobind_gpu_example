@@ -1,6 +1,9 @@
 #pragma once
 
+#include <cub/device/device_reduce.cuh>
 #include <cub/device/device_scan.cuh>
+#include <cuda/functional>
+#include <cuda/iterator>
 
 #include "esc.h"
 #include "kernels/block_reduce.h"
@@ -19,10 +22,10 @@ const int32_t BLOCK_WARPS = BLOCK_PRODUCTS / WARP_SIZE;
 // masks and counts an entry per warp of slots, and the others an entry per
 // thread block and a last entry for the end. See sort_block for what a
 // thread block writes.
-template <typename Col>
+template <typename Col, typename Val>
 struct Reduced {
     Col* cols;
-    float* vals;
+    Val* vals;
     uint32_t* masks;
     int32_t* counts;
     int32_t* open_first;
@@ -53,7 +56,8 @@ template <typename Sort, typename Col>
 struct SortBlock {
     using Discontinuity =
         cub::BlockDiscontinuity<typename Sort::Key, REDUCE_THREADS>;
-    using Scan = cub::BlockScan<RunScan, REDUCE_THREADS>;
+    using Val = typename Sort::Val;
+    using Scan = cub::BlockScan<RunScan<Val>, REDUCE_THREADS>;
     // The steps use this one after the other
     union {
         typename Sort::TempStorage sort;
@@ -62,7 +66,7 @@ struct SortBlock {
     } temp;
     // The reduced products, and how many there are
     Col reduced_cols[BLOCK_PRODUCTS];
-    float reduced_vals[BLOCK_PRODUCTS];
+    Val reduced_vals[BLOCK_PRODUCTS];
     int32_t reduced;
     // Sorted products that are the last of their run
     uint32_t tails[BLOCK_WARPS];
@@ -100,19 +104,23 @@ struct SortBlock {
 // product of its row, then its column in the low col_bits bits. The products
 // of a row are consecutive, so this is the order by row and column. A key
 // has at most key_bits bits, and Sort::Key is an unsigned integer with at
-// least as many. Sort is MergeSort or RadixSort. Col is the type of the
-// columns of the reduced products, as in esc.h.
+// least as many. Sort is MergeSort or RadixSort, and the values are of type
+// Sort::Val. Col is the type of the columns of the reduced products, as in
+// esc.h.
 //
 // With NarrowKeys, the sort is on the bits that the keys of the thread block
 // have: the largest offset in a key is the one of the row of the last
 // product, so a block with products of one row sorts on col_bits bits.
 // Without, the sort is on key_bits bits.
 template <typename Sort, typename Col, bool NarrowKeys>
-__device__ void sort_block(SortBlock<Sort, Col>& shared, CSRMatrix A,
-                           CSRMatrix B, const int32_t* T, const int32_t* R,
-                           int32_t n, int col_bits, int key_bits, int32_t b,
-                           Reduced<Col> out) {
+__device__ void sort_block(SortBlock<Sort, Col>& shared,
+                           CSRMatrix<typename Sort::Val> A,
+                           CSRMatrix<typename Sort::Val> B, const int32_t* T,
+                           const int32_t* R, int32_t n, int col_bits,
+                           int key_bits, int32_t b,
+                           Reduced<Col, typename Sort::Val> out) {
     using Key = typename Sort::Key;
+    using Val = typename Sort::Val;
     const int32_t block_begin = b * BLOCK_PRODUCTS;
     const int32_t block_end = cuda::std::min(block_begin + BLOCK_PRODUCTS, n);
     if (threadIdx.x < BLOCK_WARPS) {
@@ -128,7 +136,7 @@ __device__ void sort_block(SortBlock<Sort, Col>& shared, CSRMatrix A,
     const int32_t lane = threadIdx.x % warpSize;
     const int32_t warp_begin = block_begin + (threadIdx.x - lane) * ROUNDS;
     Key keys[ROUNDS];
-    float values[ROUNDS];
+    Val values[ROUNDS];
     // The nonzero of A and the row of the product of the round before
     int32_t jp = 0;
     int32_t i = 0;
@@ -153,7 +161,7 @@ __device__ void sort_block(SortBlock<Sort, Col>& shared, CSRMatrix A,
             jp = find_offset(T, A.nnz, last_jp, t);
             i = find_offset(R, A.m, last_i, t);
         }
-        const Product product = get_product(A, B, T, jp, t);
+        const Product<Val> product = get_product(A, B, T, jp, t);
         const int32_t row = cuda::std::max(R[i], block_begin) - block_begin;
         keys[round] = static_cast<Key>(row) << col_bits | product.k;
         values[round] = product.v;
@@ -191,7 +199,7 @@ __device__ void sort_block(SortBlock<Sort, Col>& shared, CSRMatrix A,
     typename SortBlock<Sort, Col>::Discontinuity(shared.temp.discontinuity)
         .FlagHeadsAndTails(head, tail, keys, cuda::std::not_equal_to<>{});
     __syncthreads();
-    RunScan runs[ROUNDS];
+    RunScan<Val> runs[ROUNDS];
     for (int32_t q = 0; q < ROUNDS; q++) {
         runs[q] = {head[q], values[q]};
     }
@@ -293,10 +301,10 @@ __global__ inline void open_rows_kernel(const int32_t* R, Blocks blocks,
 
 // Copies the n_open open reduced products from the slots of the thread
 // blocks, in order, in rounds: see ROUNDS
-template <typename Col>
+template <typename Col, typename Val>
 __global__ void compact_kernel(Blocks blocks, const Col* block_cols,
-                               const float* block_vals, int32_t n_open,
-                               Col* cols, float* vals) {
+                               const Val* block_vals, int32_t n_open,
+                               Col* cols, Val* vals) {
     const int32_t thread = blockIdx.x * blockDim.x + threadIdx.x;
     const int32_t lane = thread % warpSize;
     const int32_t warp_begin = (thread - lane) * ROUNDS;
@@ -317,13 +325,129 @@ __global__ void compact_kernel(Blocks blocks, const Col* block_cols,
     }
 }
 
+// Number of thread blocks that row i has products in
+struct RowRuns {
+    const int32_t* R;
+
+    __device__ int32_t operator()(int32_t i) const {
+        if (R[i] == R[i + 1]) {
+            return 0;
+        }
+        return (R[i + 1] - 1) / BLOCK_PRODUCTS - R[i] / BLOCK_PRODUCTS + 1;
+    }
+};
+
+// One pass of the merge of the runs of the open rows, in rounds: see ROUNDS.
+// The open reduced products of a row are one run per thread block that the
+// row has products in, and a run is sorted by column. Before pass p, every
+// group of 2^p runs of a row is sorted, with the groups counted from the
+// first run of the row. The pass merges each pair of groups: a reduced
+// product goes after the ones of its group before it and after the ones of
+// the other group of the pair that sort before it, which a search counts.
+// Reduced products with the same column keep the order of the runs.
+//
+// A row with k runs is sorted after bit_width(k - 1) passes. No later pass
+// writes its reduced products, except for one copy if they are not in the
+// buffers that the last of the `passes` passes writes.
+template <typename Col, typename Val>
+__global__ void merge_pass_kernel(const int32_t* R, const int32_t* open_R,
+                                  int32_t m, Blocks blocks, int32_t n_open,
+                                  int32_t pass, int32_t passes,
+                                  const Col* cols, const Val* vals,
+                                  Col* out_cols, Val* out_vals) {
+    const int32_t thread = blockIdx.x * blockDim.x + threadIdx.x;
+    const int32_t lane = thread % warpSize;
+    const int32_t warp_begin = (thread - lane) * ROUNDS;
+    // The row of the reduced product of the round before
+    int32_t i = 0;
+    for (int32_t round = 0; round < ROUNDS; round++) {
+        const int32_t o = warp_begin + round * warpSize + lane;
+        const int32_t last_i = __shfl_sync(0xffffffff, i, warpSize - 1);
+        if (o >= n_open) {
+            continue;
+        }
+        i = round == 0 ? find_offset(open_R, m, o)
+                       : find_offset(open_R, m, last_i, o);
+        // Run j of the row is of thread block first + j
+        const int32_t first = R[i] / BLOCK_PRODUCTS;
+        const int32_t runs = (R[i + 1] - 1) / BLOCK_PRODUCTS - first + 1;
+        const int32_t sorted_after =
+            cuda::std::bit_width(static_cast<uint32_t>(runs - 1));
+        if (pass > sorted_after ||
+            (pass == sorted_after && (passes - pass) % 2 == 0)) {
+            continue;
+        }
+        int32_t to = o;
+        if (pass < sorted_after) {
+            // Where run j of the row starts. Run `runs` is the end.
+            const auto run_begin = [&](int32_t j) {
+                if (j == 0) {
+                    return open_R[i];
+                }
+                return j < runs ? blocks.open_offset[first + j] : open_R[i + 1];
+            };
+            const int32_t b =
+                find_offset(blocks.open_offset, blocks.n_blocks, first, o);
+            const int32_t group = (b - first) >> pass;
+            const Col col = cols[o];
+            if (group % 2 == 0) {
+                // The ones of the next group with a smaller column go
+                // before it
+                const Col* begin = cols + run_begin((group + 1) << pass);
+                const Col* end = cols + run_begin((group + 2) << pass);
+                to += cuda::std::lower_bound(begin, end, col) - begin;
+            } else {
+                // The ones of the group before with a larger column go
+                // after it
+                const Col* begin = cols + run_begin((group - 1) << pass);
+                const Col* end = cols + run_begin(group << pass);
+                to -= end - cuda::std::upper_bound(begin, end, col);
+            }
+        }
+        out_cols[to] = cols[o];
+        out_vals[to] = vals[o];
+    }
+}
+
+// Sorts the n_open open reduced products of each row by column, with a
+// merge of the runs of the row. cols and vals hold the sorted reduced
+// products afterwards.
+template <typename Col, typename Val>
+void merge_runs(Buffer<Col>& cols, Buffer<Val>& vals, int32_t n_open,
+                const int32_t* R, const int32_t* open_R, int32_t m,
+                Blocks blocks) {
+    // A pass halves the runs of a row, so the row with the most runs says
+    // how many passes there are
+    Buffer<int32_t> max_runs(1);
+    run_cub([&](void* temp, size_t& bytes) {
+        return cub::DeviceReduce::TransformReduce(
+            temp, bytes, cuda::counting_iterator<int32_t>(0), max_runs.ptr, m,
+            cuda::maximum<>{}, RowRuns{R}, 0, DEFAULT_STREAM);
+    });
+    const int32_t passes = cuda::std::bit_width(
+        static_cast<uint32_t>(read_scalar(max_runs.ptr) - 1));
+
+    // A pass reads one pair of buffers and writes the other
+    Buffer<Col> cols_alt(n_open);
+    Buffer<Val> vals_alt(n_open);
+    for (int32_t pass = 0; pass < passes; pass++) {
+        merge_pass_kernel<Col, Val>
+            <<<num_round_blocks(n_open), BLOCK_SIZE, 0, DEFAULT_STREAM>>>(
+                R, open_R, m, blocks, n_open, pass, passes, cols.ptr, vals.ptr,
+                cols_alt.ptr, vals_alt.ptr);
+        CHECK_CUDA(cudaGetLastError());
+        std::swap(cols.ptr, cols_alt.ptr);
+        std::swap(vals.ptr, vals_alt.ptr);
+    }
+}
+
 // Copies the n_finished finished reduced products from the slots of the
 // thread blocks to C, in rounds: see ROUNDS. open_ranks are of the nonzeros
 // of the open rows.
-template <typename Col>
+template <typename Col, typename Val>
 __global__ void finished_kernel(Blocks blocks, Ranks open_ranks,
-                                const Col* block_cols, const float* block_vals,
-                                int32_t n_finished, int32_t* crd, float* val) {
+                                const Col* block_cols, const Val* block_vals,
+                                int32_t n_finished, int32_t* crd, Val* val) {
     const int32_t thread = blockIdx.x * blockDim.x + threadIdx.x;
     const int32_t lane = thread % warpSize;
     const int32_t warp_begin = (thread - lane) * ROUNDS;
@@ -370,6 +494,10 @@ struct AfterFinished {
     __device__ int32_t operator()(int32_t i, int32_t o) const {
         return o + ranks.before(R[i]) - open_R[i];
     }
+    template <typename Col>
+    __device__ int32_t col(Col col) const {
+        return col;
+    }
 };
 
 // Thread i writes the offset of row i of C
@@ -388,24 +516,30 @@ __global__ inline void row_offsets_kernel(const int32_t* R, Ranks ranks,
 // Block-ESC on n products. reduce(R, n_blocks, out) launches the kernels
 // that expand and reduce the n_blocks thread blocks, which write to `out` as
 // sort_block does. Col is the type of the columns of the reduced products.
-template <typename Col, typename Reduce>
-CSRMatrixOut reduce_esc(const CSRMatrix& A, const int32_t* T, int32_t n,
-                        Reduce reduce) {
+//
+// With MergeRuns, the open reduced products of a row are sorted with a merge
+// of the runs of its thread blocks, so every thread block must write the
+// reduced products of a row in the order of their columns. Without, they
+// are sorted as in ESC.
+template <typename Col, bool MergeRuns, typename Val, typename Reduce>
+CSRMatrixOut<Val> reduce_esc(const CSRMatrix<Val>& A, const int32_t* T,
+                             int32_t n, Reduce reduce) {
     Buffer<int32_t> R(A.m + 1);
     row_products(A, T, R.ptr);
 
     // Expand and reduce in each thread block
     const int32_t n_blocks = num_product_blocks(n);
     Buffer<Col> block_cols(n);
-    Buffer<float> block_vals(n);
+    Buffer<Val> block_vals(n);
     Buffer<uint32_t> masks(num_warps(n) + 1);
     Buffer<int32_t> offsets(num_warps(n) + 1);
     Buffer<int32_t> open_first(n_blocks + 1);
     Buffer<int32_t> open_offset(n_blocks + 1);
     Buffer<int32_t> finished_offset(n_blocks + 1);
     reduce(R.ptr, n_blocks,
-           Reduced<Col>{block_cols.ptr, block_vals.ptr, masks.ptr, offsets.ptr,
-                        open_first.ptr, open_offset.ptr, finished_offset.ptr});
+           Reduced<Col, Val>{block_cols.ptr, block_vals.ptr, masks.ptr,
+                             offsets.ptr, open_first.ptr, open_offset.ptr,
+                             finished_offset.ptr});
     sum_counts(masks.ptr, offsets.ptr, n);
     const Ranks ranks{masks.ptr, offsets.ptr};
 
@@ -429,7 +563,7 @@ CSRMatrixOut reduce_esc(const CSRMatrix& A, const int32_t* T, int32_t n,
         R.ptr, blocks, A.m, open_R.ptr);
     CHECK_CUDA(cudaGetLastError());
     Buffer<Col> open_cols(n_open);
-    Buffer<float> open_vals(n_open);
+    Buffer<Val> open_vals(n_open);
     Buffer<uint32_t> open_masks(num_warps(n_open) + 1);
     Buffer<int32_t> open_offsets(num_warps(n_open) + 1);
     const Ranks open_ranks{open_masks.ptr, open_offsets.ptr};
@@ -438,12 +572,17 @@ CSRMatrixOut reduce_esc(const CSRMatrix& A, const int32_t* T, int32_t n,
         sum_counts(open_masks.ptr, open_offsets.ptr, 0);
         open_nnz = 0;
     } else {
-        compact_kernel<Col>
+        compact_kernel<Col, Val>
             <<<num_round_blocks(n_open), BLOCK_SIZE, 0, DEFAULT_STREAM>>>(
                 blocks, block_cols.ptr, block_vals.ptr, n_open, open_cols.ptr,
                 open_vals.ptr);
         CHECK_CUDA(cudaGetLastError());
-        sort_rows(open_cols, open_vals, n_open, A.m, open_R.ptr);
+        if constexpr (MergeRuns) {
+            merge_runs(open_cols, open_vals, n_open, R.ptr, open_R.ptr, A.m,
+                       blocks);
+        } else {
+            sort_rows(open_cols, open_vals, n_open, A.m, open_R.ptr);
+        }
         open_nnz = count_sorted(open_R.ptr, A.m, open_cols.ptr, n_open,
                                 open_masks.ptr, open_offsets.ptr);
     }
@@ -451,11 +590,11 @@ CSRMatrixOut reduce_esc(const CSRMatrix& A, const int32_t* T, int32_t n,
     // C: the finished reduced products and the nonzeros of the open rows
     const int32_t nnz = n_finished + open_nnz;
     Buffer<int32_t> C_crd(nnz);
-    Buffer<float> C_val(nnz);
+    Buffer<Val> C_val(nnz);
     if (n_open > 0) {
         CHECK_CUDA(
-            cudaMemsetAsync(C_val.ptr, 0, nnz * sizeof(float), DEFAULT_STREAM));
-        emit_kernel<Col, AfterFinished>
+            cudaMemsetAsync(C_val.ptr, 0, nnz * sizeof(Val), DEFAULT_STREAM));
+        emit_kernel<Col, Val, AfterFinished>
             <<<num_round_blocks(n_open), BLOCK_SIZE, 0, DEFAULT_STREAM>>>(
                 open_ranks, open_cols.ptr, open_vals.ptr, n_open,
                 AfterFinished{R.ptr, ranks, open_R.ptr, A.m}, C_crd.ptr,
@@ -463,7 +602,7 @@ CSRMatrixOut reduce_esc(const CSRMatrix& A, const int32_t* T, int32_t n,
         CHECK_CUDA(cudaGetLastError());
     }
     if (n_finished > 0) {
-        finished_kernel<Col>
+        finished_kernel<Col, Val>
             <<<num_round_blocks(n_finished), BLOCK_SIZE, 0, DEFAULT_STREAM>>>(
                 blocks, open_ranks, block_cols.ptr, block_vals.ptr, n_finished,
                 C_crd.ptr, C_val.ptr);

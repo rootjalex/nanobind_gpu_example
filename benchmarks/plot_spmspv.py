@@ -16,6 +16,7 @@ COLORS = {
     "block_esc": "#3399DD",
     "block_esc_wide_keys": "#DDAA33",
     "esc_wide_keys": "#DDAA33",
+    "esc_one_sort": "#DDAA33",
     "block_esc_merge": "#882255",
     "hash": "#999933",
     "hash_dense": "#EE7733",
@@ -32,7 +33,10 @@ COLORS = {
     "lay_atomic_naive": "#DDCC77",
     "lay_sort_merge": "#661100",
     "nacho": "#332288",
-    "nacho_tuned": "#AA4499",
+    "ocean": "#999933",
+    "speck": "#AA4499",
+    "hsmu": "#44AA99",
+    "acspgemm": "#882255",
 }
 LABELS = {
     "dense": "Dense (Ours)",
@@ -40,6 +44,7 @@ LABELS = {
     "block_esc": "Block-ESC (Ours)",
     "block_esc_wide_keys": "Block-ESC, wide keys (Ours)",
     "esc_wide_keys": "ESC, wide keys (Ours)",
+    "esc_one_sort": "ESC, one sort (Ours)",
     "block_esc_merge": "Block-ESC, merge sort (Ours)",
     "hash": "Hash (Ours)",
     "hash_dense": "Hash-Dense (Ours)",
@@ -49,12 +54,15 @@ LABELS = {
     "adaptive_esc_merged": "Adaptive-ESC, one kernel (Ours)",
     "best": "Best of ours",
     "cusparse": "cuSPARSE",
+    "ocean": "Ocean",
+    "speck": "spECK",
+    "hsmu": "HSMU-SpGEMM",
+    "acspgemm": "AC-SpGEMM",
     "graphblast": "GraphBLAST",
     "lay_atomic_merge": "Dense-LB (Li et al.)",
     "lay_atomic_naive": "Dense-noLB (Li et al.)",
     "lay_sort_merge": "ESC-LB (Li et al.)",
     "nacho": "Nacho",
-    "nacho_tuned": "Nacho (best blocks)",
 }
 # Marker of a failed run in the bar plots
 FAILED = {"linestyle": "", "marker": "x", "markersize": 4, "markeredgewidth": 1.2}

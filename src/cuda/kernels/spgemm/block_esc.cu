@@ -10,9 +10,11 @@ namespace {
 // Block-ESC with a sort of rows and columns: every thread block is a
 // sort_block
 template <typename Sort, typename Col, bool NarrowKeys>
-__global__ void reduce_kernel(CSRMatrix A, CSRMatrix B, const int32_t* T,
+__global__ void reduce_kernel(CSRMatrix<typename Sort::Val> A,
+                              CSRMatrix<typename Sort::Val> B, const int32_t* T,
                               const int32_t* R, int32_t n, int col_bits,
-                              int key_bits, Reduced<Col> out) {
+                              int key_bits,
+                              Reduced<Col, typename Sort::Val> out) {
     __shared__ SortBlock<Sort, Col> shared;
     sort_block<Sort, Col, NarrowKeys>(shared, A, B, T, R, n, col_bits, key_bits,
                                       blockIdx.x, out);
@@ -22,12 +24,12 @@ __global__ void reduce_kernel(CSRMatrix A, CSRMatrix B, const int32_t* T,
 // The products are in row order, so the products of a row are a segment of
 // consecutive slots. The slots past the last product are a segment of their
 // own.
-template <typename Col>
+template <typename Col, typename Val>
 struct Slots {
     // The products by slot. A merge can read up to ROUNDS columns past the
     // end of a run.
     Col cols[BLOCK_PRODUCTS + ROUNDS];
-    float vals[BLOCK_PRODUCTS];
+    Val vals[BLOCK_PRODUCTS];
     // Slots that are the first of their segment, per warp of slots. The
     // entry for the end has a first slot.
     uint32_t starts[BLOCK_WARPS + 1];
@@ -53,13 +55,14 @@ struct SegmentSortTag {};
 // A merge sort. Each thread sorts its slots, and each merge round merges
 // pairs of runs of slots. At most one segment has slots in both runs of a
 // pair, and merging these slots by column merges the runs.
-template <typename Col>
+template <typename Col, typename ValT>
 struct SegmentMergeSort : SegmentSortTag {
+    using Val = ValT;
     struct TempStorage {};
 
-    __device__ static void sort(TempStorage& temp, Slots<Col>& slots,
+    __device__ static void sort(TempStorage& temp, Slots<Col, Val>& slots,
                                 uint32_t first, Col (&keys)[ROUNDS],
-                                float (&values)[ROUNDS], int col_bits) {
+                                Val (&values)[ROUNDS], int col_bits) {
         const int32_t begin = threadIdx.x * ROUNDS;
         // An odd-even transposition sort of the slots of the thread. It
         // only swaps slots of the same segment.
@@ -69,7 +72,7 @@ struct SegmentMergeSort : SegmentSortTag {
                     const Col key = keys[q];
                     keys[q] = keys[q + 1];
                     keys[q + 1] = key;
-                    const float value = values[q];
+                    const Val value = values[q];
                     values[q] = values[q + 1];
                     values[q + 1] = value;
                 }
@@ -204,9 +207,10 @@ struct AddDigits {
 // slots to the slots `to`, and reads the products that were moved to its
 // slots. No thread reads the slots between the barrier before the call and
 // the barrier in it.
-template <typename Col>
-__device__ void move_products(Slots<Col>& slots, const int32_t (&to)[ROUNDS],
-                              Col (&keys)[ROUNDS], float (&values)[ROUNDS]) {
+template <typename Col, typename Val>
+__device__ void move_products(Slots<Col, Val>& slots,
+                              const int32_t (&to)[ROUNDS], Col (&keys)[ROUNDS],
+                              Val (&values)[ROUNDS]) {
     const int32_t begin = threadIdx.x * ROUNDS;
     for (int32_t q = 0; q < ROUNDS; q++) {
         slots.cols[to[q]] = keys[q];
@@ -230,8 +234,9 @@ __device__ void move_products(Slots<Col>& slots, const int32_t (&to)[ROUNDS],
 // moves to the left by the number of earlier slots of its segment with a
 // larger digit, and to the right by the number of later slots of its
 // segment with a smaller digit.
-template <typename Col>
+template <typename Col, typename ValT>
 struct SegmentRadixSort : SegmentSortTag {
+    using Val = ValT;
     using Scan = cub::BlockScan<DigitCounts, REDUCE_THREADS>;
     struct TempStorage {
         typename Scan::TempStorage scan;
@@ -240,9 +245,9 @@ struct SegmentRadixSort : SegmentSortTag {
         uint16_t later_smaller[BLOCK_PRODUCTS];
     };
 
-    __device__ static void sort(TempStorage& temp, Slots<Col>& slots,
+    __device__ static void sort(TempStorage& temp, Slots<Col, Val>& slots,
                                 uint32_t first, Col (&keys)[ROUNDS],
-                                float (&values)[ROUNDS], int col_bits) {
+                                Val (&values)[ROUNDS], int col_bits) {
         const int32_t begin = threadIdx.x * ROUNDS;
         for (int shift = 0; shift < col_bits; shift += DIGIT_BITS) {
             int32_t digits[ROUNDS];
@@ -302,8 +307,9 @@ struct AddBoth {
 // As SegmentRadixSort, with its two scans as one: a thread scans its slots
 // and, in the other direction, the slots of the thread that is as far from
 // the end as the thread is from the start.
-template <typename Col>
+template <typename Col, typename ValT>
 struct SegmentFusedRadixSort : SegmentSortTag {
+    using Val = ValT;
     using Scan = cub::BlockScan<BothCounts, REDUCE_THREADS>;
     struct TempStorage {
         typename Scan::TempStorage scan;
@@ -312,9 +318,9 @@ struct SegmentFusedRadixSort : SegmentSortTag {
         uint16_t later_smaller[BLOCK_PRODUCTS];
     };
 
-    __device__ static void sort(TempStorage& temp, Slots<Col>& slots,
+    __device__ static void sort(TempStorage& temp, Slots<Col, Val>& slots,
                                 uint32_t first, Col (&keys)[ROUNDS],
-                                float (&values)[ROUNDS], int col_bits) {
+                                Val (&values)[ROUNDS], int col_bits) {
         const int32_t begin = threadIdx.x * ROUNDS;
         for (int shift = 0; shift < col_bits; shift += DIGIT_BITS) {
             int32_t digits[ROUNDS];
@@ -356,8 +362,9 @@ struct SegmentFusedRadixSort : SegmentSortTag {
 // the counts of the whole segment, and every slot of the segment looks them
 // up. A product goes behind the slots of its segment with a smaller digit
 // and the earlier slots with the same digit.
-template <typename Col>
+template <typename Col, typename ValT>
 struct SegmentLookupRadixSort : SegmentSortTag {
+    using Val = ValT;
     using Scan = cub::BlockScan<DigitCounts, REDUCE_THREADS>;
     struct TempStorage {
         typename Scan::TempStorage scan;
@@ -368,9 +375,9 @@ struct SegmentLookupRadixSort : SegmentSortTag {
         DigitCounts ending[REDUCE_THREADS];
     };
 
-    __device__ static void sort(TempStorage& temp, Slots<Col>& slots,
+    __device__ static void sort(TempStorage& temp, Slots<Col, Val>& slots,
                                 uint32_t first, Col (&keys)[ROUNDS],
-                                float (&values)[ROUNDS], int col_bits) {
+                                Val (&values)[ROUNDS], int col_bits) {
         const int32_t begin = threadIdx.x * ROUNDS;
         const int32_t next = begin + ROUNDS;
         // The last slot of the segment of each slot of the thread. The
@@ -425,17 +432,18 @@ struct SegmentLookupRadixSort : SegmentSortTag {
 // with Sort
 template <typename Sort, typename Col>
 struct OneRowRadixSort : SegmentSortTag {
+    using Val = typename Sort::Val;
     union TempStorage {
-        typename RadixSort<Col>::TempStorage radix;
+        typename RadixSort<Col, Val>::TempStorage radix;
         typename Sort::TempStorage segments;
     };
 
-    __device__ static void sort(TempStorage& temp, Slots<Col>& slots,
+    __device__ static void sort(TempStorage& temp, Slots<Col, Val>& slots,
                                 uint32_t first, Col (&keys)[ROUNDS],
-                                float (&values)[ROUNDS], int col_bits) {
+                                Val (&values)[ROUNDS], int col_bits) {
         // The segment of the first slot has every slot
         if (slots.segment_end[0] == BLOCK_PRODUCTS) {
-            RadixSort<Col>::sort(temp.radix, keys, values, col_bits);
+            RadixSort<Col, Val>::sort(temp.radix, keys, values, col_bits);
         } else {
             Sort::sort(temp.segments, slots, first, keys, values, col_bits);
         }
@@ -446,12 +454,14 @@ struct OneRowRadixSort : SegmentSortTag {
 // keys: the segment of each row is sorted by column, see Slots. Sort is a
 // sort of segments, and the columns have col_bits bits.
 template <typename Sort, typename Col>
-__global__ void segment_reduce_kernel(CSRMatrix A, CSRMatrix B,
+__global__ void segment_reduce_kernel(CSRMatrix<typename Sort::Val> A,
+                                      CSRMatrix<typename Sort::Val> B,
                                       const int32_t* T, const int32_t* R,
                                       int32_t n, int col_bits,
-                                      Reduced<Col> out) {
+                                      Reduced<Col, typename Sort::Val> out) {
+    using Val = typename Sort::Val;
     using Discontinuity = cub::BlockDiscontinuity<Col, REDUCE_THREADS>;
-    using Scan = cub::BlockScan<RunScan, REDUCE_THREADS>;
+    using Scan = cub::BlockScan<RunScan<Val>, REDUCE_THREADS>;
     // The steps use the shared memory one after the other
     __shared__ union {
         typename Sort::TempStorage sort;
@@ -460,7 +470,7 @@ __global__ void segment_reduce_kernel(CSRMatrix A, CSRMatrix B,
     } temp;
     // The products during the sort. Their cols and vals hold the reduced
     // products after it.
-    __shared__ Slots<Col> slots;
+    __shared__ Slots<Col, Val> slots;
     // How many reduced products there are
     __shared__ int32_t reduced;
     // Sorted products that are the last of their run
@@ -515,7 +525,7 @@ __global__ void segment_reduce_kernel(CSRMatrix A, CSRMatrix B,
                 jp = find_offset(T, A.nnz, last_jp, t);
                 i = find_offset(R, A.m, last_i, t);
             }
-            const Product product = get_product(A, B, T, jp, t);
+            const Product<Val> product = get_product(A, B, T, jp, t);
             slots.cols[slot] = product.k;
             slots.vals[slot] = product.v;
             segment_begin = cuda::std::max(R[i], block_begin) - block_begin;
@@ -546,7 +556,7 @@ __global__ void segment_reduce_kernel(CSRMatrix A, CSRMatrix B,
     // Sort. A thread has the ROUNDS consecutive slots from `begin`.
     const int32_t begin = threadIdx.x * ROUNDS;
     Col keys[ROUNDS];
-    float values[ROUNDS];
+    Val values[ROUNDS];
     // Bit q is set if slot begin + q is the first of its segment. Bit
     // ROUNDS is of the first slot of the next thread.
     uint32_t first = 0;
@@ -567,7 +577,7 @@ __global__ void segment_reduce_kernel(CSRMatrix A, CSRMatrix B,
     Discontinuity(temp.discontinuity)
         .FlagHeadsAndTails(head, tail, keys, cuda::std::not_equal_to<>{});
     __syncthreads();
-    RunScan runs[ROUNDS];
+    RunScan<Val> runs[ROUNDS];
     for (int32_t q = 0; q < ROUNDS; q++) {
         head[q] |= first >> q & 1;
         tail[q] |= first >> (q + 1) & 1;
@@ -628,11 +638,16 @@ __global__ void segment_reduce_kernel(CSRMatrix A, CSRMatrix B,
 // Block-ESC on n products, with the sort of the thread blocks as Sort and
 // the columns of the reduced products as Col. NarrowKeys, col_bits and
 // key_bits are as in sort_block. A sort of segments only has col_bits.
-template <typename Sort, typename Col, bool NarrowKeys>
-CSRMatrixOut block_esc(const CSRMatrix& A, const CSRMatrix& B, const int32_t* T,
-                       int32_t n, int col_bits, int key_bits) {
-    return reduce_esc<Col>(
-        A, T, n, [&](const int32_t* R, int32_t n_blocks, Reduced<Col> out) {
+// MergeRuns is as in reduce_esc.
+template <typename Sort, typename Col, bool NarrowKeys, bool MergeRuns = false>
+CSRMatrixOut<typename Sort::Val> block_esc(
+    const CSRMatrix<typename Sort::Val>& A,
+    const CSRMatrix<typename Sort::Val>& B, const int32_t* T, int32_t n,
+    int col_bits, int key_bits) {
+    using Val = typename Sort::Val;
+    return reduce_esc<Col, MergeRuns>(
+        A, T, n,
+        [&](const int32_t* R, int32_t n_blocks, Reduced<Col, Val> out) {
             if constexpr (std::is_base_of_v<SegmentSortTag, Sort>) {
                 segment_reduce_kernel<Sort, Col>
                     <<<n_blocks, REDUCE_THREADS, 0, DEFAULT_STREAM>>>(
@@ -646,33 +661,34 @@ CSRMatrixOut block_esc(const CSRMatrix& A, const CSRMatrix& B, const int32_t* T,
         });
 }
 
-// MergeSort or RadixSort of keys of type Key
-template <bool Radix, typename Key>
-using BlockSort = std::conditional_t<Radix, RadixSort<Key>, MergeSort<Key>>;
+// MergeSort or RadixSort of keys of type Key, with values of type Val
+template <bool Radix, typename Key, typename Val>
+using BlockSort =
+    std::conditional_t<Radix, RadixSort<Key, Val>, MergeSort<Key, Val>>;
 
 // The sort of the segments of a thread block for a SegmentSort, of columns
 // of type Col
-template <SegmentSort Sort, typename Col>
+template <SegmentSort Sort, typename Col, typename Val>
 using SegmentsSort = std::tuple_element_t<
     static_cast<size_t>(Sort),
-    std::tuple<SegmentRadixSort<Col>, SegmentFusedRadixSort<Col>,
-               SegmentLookupRadixSort<Col>, SegmentMergeSort<Col>>>;
+    std::tuple<SegmentRadixSort<Col, Val>, SegmentFusedRadixSort<Col, Val>,
+               SegmentLookupRadixSort<Col, Val>, SegmentMergeSort<Col, Val>>>;
 
 // The same, with OneRowRadixSort around it if OneRowRadix
-template <SegmentSort Sort, bool OneRowRadix, typename Col>
+template <SegmentSort Sort, bool OneRowRadix, typename Col, typename Val>
 using SegmentedSort =
     std::conditional_t<OneRowRadix,
-                       OneRowRadixSort<SegmentsSort<Sort, Col>, Col>,
-                       SegmentsSort<Sort, Col>>;
+                       OneRowRadixSort<SegmentsSort<Sort, Col, Val>, Col>,
+                       SegmentsSort<Sort, Col, Val>>;
 
-}  // namespace
-
-template <bool NarrowKeys, bool Radix>
-CSRMatrixOut spgemm_block_esc(const CSRMatrix& A, const CSRMatrix& B) {
+// spgemm_block_esc, with MergeRuns as in reduce_esc
+template <typename Val, bool NarrowKeys, bool Radix, bool MergeRuns>
+CSRMatrixOut<Val> block_esc_variant(const CSRMatrix<Val>& A,
+                                    const CSRMatrix<Val>& B) {
     Buffer<int32_t> T(A.nnz + 1);
     const int32_t n = partition(A, B, T.ptr);
     if (n == 0) {
-        return no_products(A.m);
+        return no_products<Val>(A.m);
     }
     // Product indices are int32_t
     if (n > INT32_MAX - BLOCK_PRODUCTS) {
@@ -684,24 +700,38 @@ CSRMatrixOut spgemm_block_esc(const CSRMatrix& A, const CSRMatrix& B) {
     const int col_bits = index_bits(NarrowKeys ? B.n : INT32_MAX);
     const int key_bits = index_bits(BLOCK_PRODUCTS) + col_bits;
     if (NarrowKeys && fits_uint16(B.n)) {
-        return block_esc<BlockSort<Radix, uint32_t>, uint16_t, NarrowKeys>(
-            A, B, T.ptr, n, col_bits, key_bits);
+        return block_esc<BlockSort<Radix, uint32_t, Val>, uint16_t, NarrowKeys,
+                         MergeRuns>(A, B, T.ptr, n, col_bits, key_bits);
     }
     if (key_bits <= 32) {
-        return block_esc<BlockSort<Radix, uint32_t>, int32_t, NarrowKeys>(
-            A, B, T.ptr, n, col_bits, key_bits);
+        return block_esc<BlockSort<Radix, uint32_t, Val>, int32_t, NarrowKeys,
+                         MergeRuns>(A, B, T.ptr, n, col_bits, key_bits);
     }
-    return block_esc<BlockSort<Radix, uint64_t>, int32_t, NarrowKeys>(
-        A, B, T.ptr, n, col_bits, key_bits);
+    return block_esc<BlockSort<Radix, uint64_t, Val>, int32_t, NarrowKeys,
+                     MergeRuns>(A, B, T.ptr, n, col_bits, key_bits);
 }
 
-template <SegmentSort Sort, bool OneRowRadix>
-CSRMatrixOut spgemm_block_esc_segmented(const CSRMatrix& A,
-                                        const CSRMatrix& B) {
+}  // namespace
+
+template <typename Val, bool NarrowKeys, bool Radix>
+CSRMatrixOut<Val> spgemm_block_esc(const CSRMatrix<Val>& A,
+                                   const CSRMatrix<Val>& B) {
+    return block_esc_variant<Val, NarrowKeys, Radix, false>(A, B);
+}
+
+template <typename Val>
+CSRMatrixOut<Val> spgemm_block_esc_merge_runs(const CSRMatrix<Val>& A,
+                                              const CSRMatrix<Val>& B) {
+    return block_esc_variant<Val, true, true, true>(A, B);
+}
+
+template <typename Val, SegmentSort Sort, bool OneRowRadix>
+CSRMatrixOut<Val> spgemm_block_esc_segmented(const CSRMatrix<Val>& A,
+                                             const CSRMatrix<Val>& B) {
     Buffer<int32_t> T(A.nnz + 1);
     const int32_t n = partition(A, B, T.ptr);
     if (n == 0) {
-        return no_products(A.m);
+        return no_products<Val>(A.m);
     }
     // Product indices are int32_t
     if (n > INT32_MAX - BLOCK_PRODUCTS) {
@@ -709,37 +739,79 @@ CSRMatrixOut spgemm_block_esc_segmented(const CSRMatrix& A,
     }
     const int col_bits = index_bits(B.n);
     if (fits_uint16(B.n)) {
-        return block_esc<SegmentedSort<Sort, OneRowRadix, uint16_t>, uint16_t,
-                         true>(A, B, T.ptr, n, col_bits, col_bits);
+        return block_esc<SegmentedSort<Sort, OneRowRadix, uint16_t, Val>,
+                         uint16_t, true>(A, B, T.ptr, n, col_bits, col_bits);
     }
-    return block_esc<SegmentedSort<Sort, OneRowRadix, int32_t>, int32_t, true>(
-        A, B, T.ptr, n, col_bits, col_bits);
+    return block_esc<SegmentedSort<Sort, OneRowRadix, int32_t, Val>, int32_t,
+                     true>(A, B, T.ptr, n, col_bits, col_bits);
 }
 
-template CSRMatrixOut spgemm_block_esc<true, true>(const CSRMatrix&,
-                                                   const CSRMatrix&);
-template CSRMatrixOut spgemm_block_esc<false, true>(const CSRMatrix&,
-                                                    const CSRMatrix&);
-template CSRMatrixOut spgemm_block_esc<true, false>(const CSRMatrix&,
-                                                    const CSRMatrix&);
-template CSRMatrixOut spgemm_block_esc<false, false>(const CSRMatrix&,
-                                                     const CSRMatrix&);
-template CSRMatrixOut spgemm_block_esc_segmented<SegmentSort::Radix, false>(
-    const CSRMatrix&, const CSRMatrix&);
-template CSRMatrixOut spgemm_block_esc_segmented<SegmentSort::Radix, true>(
-    const CSRMatrix&, const CSRMatrix&);
-template CSRMatrixOut
-spgemm_block_esc_segmented<SegmentSort::RadixFused, false>(const CSRMatrix&,
-                                                           const CSRMatrix&);
-template CSRMatrixOut spgemm_block_esc_segmented<SegmentSort::RadixFused, true>(
-    const CSRMatrix&, const CSRMatrix&);
-template CSRMatrixOut
-spgemm_block_esc_segmented<SegmentSort::RadixLookup, false>(const CSRMatrix&,
-                                                            const CSRMatrix&);
-template CSRMatrixOut
-spgemm_block_esc_segmented<SegmentSort::RadixLookup, true>(const CSRMatrix&,
-                                                           const CSRMatrix&);
-template CSRMatrixOut spgemm_block_esc_segmented<SegmentSort::Merge, false>(
-    const CSRMatrix&, const CSRMatrix&);
-template CSRMatrixOut spgemm_block_esc_segmented<SegmentSort::Merge, true>(
-    const CSRMatrix&, const CSRMatrix&);
+// The variants for float and for double
+template CSRMatrixOut<float> spgemm_block_esc_merge_runs<float>(
+    const CSRMatrix<float>&, const CSRMatrix<float>&);
+template CSRMatrixOut<double> spgemm_block_esc_merge_runs<double>(
+    const CSRMatrix<double>&, const CSRMatrix<double>&);
+template CSRMatrixOut<float> spgemm_block_esc<float, true, true>(
+    const CSRMatrix<float>&, const CSRMatrix<float>&);
+template CSRMatrixOut<float> spgemm_block_esc<float, false, true>(
+    const CSRMatrix<float>&, const CSRMatrix<float>&);
+template CSRMatrixOut<float> spgemm_block_esc<float, true, false>(
+    const CSRMatrix<float>&, const CSRMatrix<float>&);
+template CSRMatrixOut<float> spgemm_block_esc<float, false, false>(
+    const CSRMatrix<float>&, const CSRMatrix<float>&);
+template CSRMatrixOut<float>
+spgemm_block_esc_segmented<float, SegmentSort::Radix, false>(
+    const CSRMatrix<float>&, const CSRMatrix<float>&);
+template CSRMatrixOut<float>
+spgemm_block_esc_segmented<float, SegmentSort::Radix, true>(
+    const CSRMatrix<float>&, const CSRMatrix<float>&);
+template CSRMatrixOut<float>
+spgemm_block_esc_segmented<float, SegmentSort::RadixFused, false>(
+    const CSRMatrix<float>&, const CSRMatrix<float>&);
+template CSRMatrixOut<float>
+spgemm_block_esc_segmented<float, SegmentSort::RadixFused, true>(
+    const CSRMatrix<float>&, const CSRMatrix<float>&);
+template CSRMatrixOut<float>
+spgemm_block_esc_segmented<float, SegmentSort::RadixLookup, false>(
+    const CSRMatrix<float>&, const CSRMatrix<float>&);
+template CSRMatrixOut<float>
+spgemm_block_esc_segmented<float, SegmentSort::RadixLookup, true>(
+    const CSRMatrix<float>&, const CSRMatrix<float>&);
+template CSRMatrixOut<float>
+spgemm_block_esc_segmented<float, SegmentSort::Merge, false>(
+    const CSRMatrix<float>&, const CSRMatrix<float>&);
+template CSRMatrixOut<float>
+spgemm_block_esc_segmented<float, SegmentSort::Merge, true>(
+    const CSRMatrix<float>&, const CSRMatrix<float>&);
+template CSRMatrixOut<double> spgemm_block_esc<double, true, true>(
+    const CSRMatrix<double>&, const CSRMatrix<double>&);
+template CSRMatrixOut<double> spgemm_block_esc<double, false, true>(
+    const CSRMatrix<double>&, const CSRMatrix<double>&);
+template CSRMatrixOut<double> spgemm_block_esc<double, true, false>(
+    const CSRMatrix<double>&, const CSRMatrix<double>&);
+template CSRMatrixOut<double> spgemm_block_esc<double, false, false>(
+    const CSRMatrix<double>&, const CSRMatrix<double>&);
+template CSRMatrixOut<double>
+spgemm_block_esc_segmented<double, SegmentSort::Radix, false>(
+    const CSRMatrix<double>&, const CSRMatrix<double>&);
+template CSRMatrixOut<double>
+spgemm_block_esc_segmented<double, SegmentSort::Radix, true>(
+    const CSRMatrix<double>&, const CSRMatrix<double>&);
+template CSRMatrixOut<double>
+spgemm_block_esc_segmented<double, SegmentSort::RadixFused, false>(
+    const CSRMatrix<double>&, const CSRMatrix<double>&);
+template CSRMatrixOut<double>
+spgemm_block_esc_segmented<double, SegmentSort::RadixFused, true>(
+    const CSRMatrix<double>&, const CSRMatrix<double>&);
+template CSRMatrixOut<double>
+spgemm_block_esc_segmented<double, SegmentSort::RadixLookup, false>(
+    const CSRMatrix<double>&, const CSRMatrix<double>&);
+template CSRMatrixOut<double>
+spgemm_block_esc_segmented<double, SegmentSort::RadixLookup, true>(
+    const CSRMatrix<double>&, const CSRMatrix<double>&);
+template CSRMatrixOut<double>
+spgemm_block_esc_segmented<double, SegmentSort::Merge, false>(
+    const CSRMatrix<double>&, const CSRMatrix<double>&);
+template CSRMatrixOut<double>
+spgemm_block_esc_segmented<double, SegmentSort::Merge, true>(
+    const CSRMatrix<double>&, const CSRMatrix<double>&);

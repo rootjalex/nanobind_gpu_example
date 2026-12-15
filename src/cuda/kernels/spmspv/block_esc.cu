@@ -19,9 +19,9 @@ template <typename Row>
 __global__ void reduce_kernel(CSCMatrix A, SparseVector x, const int32_t* T,
                               int32_t n, int key_bits, Row* rows, float* vals,
                               int32_t* counts) {
-    using Sort = RadixSort<Row>;
+    using Sort = RadixSort<Row, float>;
     using Discontinuity = cub::BlockDiscontinuity<Row, REDUCE_THREADS>;
-    using Scan = cub::BlockScan<RunScan, REDUCE_THREADS>;
+    using Scan = cub::BlockScan<RunScan<float>, REDUCE_THREADS>;
     // The steps use the shared memory one after the other
     __shared__ union {
         typename Sort::TempStorage sort;
@@ -70,7 +70,7 @@ __global__ void reduce_kernel(CSCMatrix A, SparseVector x, const int32_t* T,
     Discontinuity(temp.discontinuity)
         .FlagHeadsAndTails(head, tail, keys, cuda::std::not_equal_to<>{});
     __syncthreads();
-    RunScan runs[ROUNDS];
+    RunScan<float> runs[ROUNDS];
     for (int32_t p = 0; p < ROUNDS; p++) {
         runs[p] = {head[p], values[p]};
     }

@@ -10,3 +10,15 @@
 [submodule "third_party/nacho"]
 	path = third_party/nacho
 	url = git@github.com:rootjalex/nacho.git
+[submodule "third_party/ocean"]
+	path = third_party/ocean
+	url = https://github.com/CornellHPC/Ocean-SpGEMM.git
+[submodule "third_party/speck"]
+	path = third_party/speck
+	url = https://github.com/GPUPeople/spECK.git
+[submodule "third_party/acspgemm"]
+	path = third_party/acspgemm
+	url = https://github.com/GPUPeople/ACSpGEMM.git
+[submodule "third_party/hsmu"]
+	path = third_party/hsmu
+	url = https://github.com/wuminqaq/HSMU-SpGEMM.git

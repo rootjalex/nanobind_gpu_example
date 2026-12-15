@@ -14,10 +14,10 @@ SparseVectorOut spmspv_cusparse(const CSCMatrix& A, const SparseVector& x) {
     Buffer<int32_t> x_pos(2);
     CHECK_CUDA(cudaMemcpyAsync(x_pos.ptr, x_pos_host, sizeof(x_pos_host),
                                cudaMemcpyHostToDevice, DEFAULT_STREAM));
-    const CSRMatrix xT{x_pos.ptr, x.crd, x.val, 1, A.n, x.nnz};
-    const CSRMatrix AT{A.pos, A.crd, A.val, A.n, A.m, A.nnz};
+    const CSRMatrix<float> xT{x_pos.ptr, x.crd, x.val, 1, A.n, x.nnz};
+    const CSRMatrix<float> AT{A.pos, A.crd, A.val, A.n, A.m, A.nnz};
 
-    const CSRMatrixOut zT = spgemm_cusparse(xT, AT);
+    const CSRMatrixOut<float> zT = spgemm_cusparse(xT, AT);
     gpu_free(zT.pos);
     return {zT.crd, zT.val, zT.nnz};
 }

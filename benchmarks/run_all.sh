@@ -17,7 +17,7 @@ cd "$(dirname "$0")/.."
 results=benchmarks/results
 mkdir -p $results/suitesparse $results/snap $results/scaling
 
-# SpGEMM on SuiteSparse: C = A A for every square matrix
+# SpGEMM on SuiteSparse: C = A A for every square matrix, in f32 and in f64
 uv run python benchmarks/spgemm.py --suitesparse "$suitesparse" --min-nnz 0 \
     --csv $results/suitesparse/spgemm.csv > $results/suitesparse/spgemm.log
 # SpMSpV on SuiteSparse: BFS frontiers and uniform vectors

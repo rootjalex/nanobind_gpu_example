@@ -4,38 +4,67 @@ import csv
 import os
 import pathlib
 import shlex
+import signal
 import subprocess
 import tempfile
+import threading
 
 import numpy as np
 import scipy.io
 import scipy.sparse
 from common import HARNESS, matrix_kind, matrix_size
 
-# A system is killed after this long on one matrix
-SYSTEM_S = 600
+# A system is killed if the warmup and the timed multiplications of a matrix
+# take more than this many seconds, unless --timeout says otherwise. The
+# slowest of our variants takes 0.2 seconds for one multiplication.
+SYSTEM_S = 5
+# After the timed multiplications, a system is killed if it takes more than
+# this many seconds to copy C to the host and write it
+WRITE_S = 300
 
-# Every system is an executable of benchmarks/harness, run with these options.
-# Nacho's own benchmarks run its kernels with 256 thread blocks. The other
-# block counts are for the best time that Nacho can reach on a matrix.
+# The types of the values that a system can compute in
+PRECISIONS = {"f32": np.float32, "f64": np.float64}
+
+# Every system is an executable of benchmarks/harness, run with these options,
+# and has one or both precisions. An executable with both gets
+# --precision <precision> after its options.
+# Nacho's kernels take the number of thread blocks, and Nacho's own benchmarks
+# run them with 256.
+BOTH = ("f32", "f64")
 SYSTEMS = {
-    "esc": "ours_spgemm --variant esc",
-    "esc_wide_keys": "ours_spgemm --variant esc_wide_keys",
-    "block_esc": "ours_spgemm --variant block_esc",
-    "block_esc_wide_keys": "ours_spgemm --variant block_esc_wide_keys",
-    "block_esc_merge": "ours_spgemm --variant block_esc_merge",
-    "hash_esc": "ours_spgemm --variant hash_esc",
-    "hash_esc_wide_keys": "ours_spgemm --variant hash_esc_wide_keys",
-    "adaptive_esc": "ours_spgemm --variant adaptive_esc",
-    "adaptive_esc_merged": "ours_spgemm --variant adaptive_esc_merged",
-    "cusparse": "ours_spgemm --variant cusparse",
-    "nacho_256": "nacho_spgemm --blocks 256",
-    "nacho_1024": "nacho_spgemm --blocks 1024",
-    "nacho_4096": "nacho_spgemm --blocks 4096",
-    "nacho_16384": "nacho_spgemm --blocks 16384",
-    "nacho_65536": "nacho_spgemm --blocks 65536",
-    "nacho_262144": "nacho_spgemm --blocks 262144",
+    "esc": ("ours_spgemm --variant esc", BOTH),
+    "esc_wide_keys": ("ours_spgemm --variant esc_wide_keys", BOTH),
+    "esc_one_sort": ("ours_spgemm --variant esc_one_sort", BOTH),
+    "esc_sort_reduce": ("ours_spgemm --variant esc_sort_reduce", BOTH),
+    "block_esc": ("ours_spgemm --variant block_esc", BOTH),
+    "block_esc_wide_keys": ("ours_spgemm --variant block_esc_wide_keys", BOTH),
+    "block_esc_merge": ("ours_spgemm --variant block_esc_merge", BOTH),
+    "block_esc_merge_runs": ("ours_spgemm --variant block_esc_merge_runs", BOTH),
+    "hash_esc": ("ours_spgemm --variant hash_esc", BOTH),
+    "hash_esc_wide_keys": ("ours_spgemm --variant hash_esc_wide_keys", BOTH),
+    "hash_esc_sort_reduce": ("ours_spgemm --variant hash_esc_sort_reduce", BOTH),
+    "adaptive_esc": ("ours_spgemm --variant adaptive_esc", BOTH),
+    "adaptive_esc_merged": ("ours_spgemm --variant adaptive_esc_merged", BOTH),
+    "cusparse": ("ours_spgemm --variant cusparse", BOTH),
+    "nacho": ("nacho_spgemm --blocks 256", ("f32",)),
+    "ocean": ("ocean_spgemm", ("f64",)),
+    "speck": ("speck_spgemm", BOTH),
+    "hsmu": ("hsmu_spgemm", ("f64",)),
+    "acspgemm": ("acspgemm_spgemm", BOTH),
 }
+# The systems that are timed without --systems: our three variants and the
+# other systems. The rest compare our variants with each other.
+COMPARISON = [
+    "esc",
+    "block_esc",
+    "hash_esc",
+    "cusparse",
+    "nacho",
+    "ocean",
+    "speck",
+    "hsmu",
+    "acspgemm",
+]
 
 
 def load_suitesparse(path: pathlib.Path) -> scipy.sparse.csr_array:
@@ -51,7 +80,10 @@ def count_products(A: scipy.sparse.csr_array, B: scipy.sparse.csr_array) -> int:
 
 
 def write_matrix(path: str, A: scipy.sparse.csr_array):
-    """m, n, nnz, then the pos, crd and val arrays of A in CSR."""
+    """m, n, nnz, then the pos, crd and val arrays of A in CSR.
+
+    The values are in single precision, for every system.
+    """
     with open(path, "wb") as f:
         np.array([*A.shape, A.nnz], dtype=np.int32).tofile(f)
         A.indptr.astype(np.int32).tofile(f)
@@ -59,7 +91,7 @@ def write_matrix(path: str, A: scipy.sparse.csr_array):
         A.data.astype(np.float32).tofile(f)
 
 
-def read_result(path: str, shape: tuple[int, int]):
+def read_result(path: str, shape: tuple[int, int], precision: str):
     """C as written by a system, or None if the file is incomplete."""
     with open(path, "rb") as f:
         head = np.fromfile(f, dtype=np.int32, count=2)
@@ -68,19 +100,20 @@ def read_result(path: str, shape: tuple[int, int]):
         nnz = int(head[1])
         pos = np.fromfile(f, dtype=np.int32, count=shape[0] + 1)
         crd = np.fromfile(f, dtype=np.int32, count=nnz)
-        val = np.fromfile(f, dtype=np.float32, count=nnz)
+        val = np.fromfile(f, dtype=PRECISIONS[precision], count=nnz)
     if len(pos) < shape[0] + 1 or len(val) < nnz:
         return None
     return pos, crd, val
 
 
-def same_result(result, reference: scipy.sparse.csr_array) -> bool:
+def same_result(result, reference: scipy.sparse.csr_array, precision: str) -> bool:
     """Whether a result is the reference.
 
     The columns of each row must be sorted and without duplicates. The values
-    may differ by rounding. scipy drops the nonzeros that sum to zero, so
-    a result may have nonzeros that the reference does not have, with a value
-    of about zero.
+    may differ by the rounding of the precision. scipy drops the nonzeros that
+    sum to zero, so a result may have nonzeros that the reference does not
+    have, with a value of about zero. It must have every nonzero of the
+    reference.
     """
     pos, crd, val = result
     m, n = reference.shape
@@ -92,40 +125,69 @@ def same_result(result, reference: scipy.sparse.csr_array) -> bool:
     if np.any(np.diff(rows * n + crd) <= 0):
         return False
 
+    # The nonzeros of the reference that the result has
+    ones = np.ones(len(crd), dtype=np.int8)
+    has = scipy.sparse.csr_array((ones, crd, pos), shape=(m, n))
+    wants = scipy.sparse.csr_array(
+        (np.ones(reference.nnz, dtype=np.int8), reference.indices, reference.indptr),
+        shape=(m, n),
+    )
+    if wants.multiply(has).nnz != reference.nnz:
+        return False
+
     C = scipy.sparse.csr_array((val.astype(np.float64), crd, pos), shape=(m, n))
-    tolerance = 1e-3 * np.abs(reference.data).max(initial=0)
+    rounding = {"f32": 1e-3, "f64": 1e-9}[precision]
+    tolerance = rounding * np.abs(reference.data).max(initial=0)
     return bool(np.abs((C - reference).data).max(initial=0) <= tolerance)
 
 
-def run_system(command: str, directory: str, reference: scipy.sparse.csr_array):
-    """Median time in ms of a system on C = A B, or "" if it fails.
+def run_system(
+    command: str,
+    directory: str,
+    reference: scipy.sparse.csr_array,
+    precision: str,
+    timeout: int,
+):
+    """Median time in ms of a system on C = A B, or why it failed, as a string.
 
     The system is run as `<exe> <directory> [options]`, see
-    benchmarks/harness/spgemm.h. It fails if it crashes, runs for more than
-    SYSTEM_S seconds, or returns a C that differs from the reference.
+    benchmarks/harness/spgemm.h. It fails if it crashes, has not done its
+    timed calls after `timeout` seconds, or returns a C that differs from the
+    reference.
     """
     exe, *options = shlex.split(command)
     pathlib.Path(f"{directory}/C.bin").unlink(missing_ok=True)
-    try:
-        process = subprocess.run(
-            [exe, directory, *options],
-            check=False,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            text=True,
-            timeout=SYSTEM_S,
-        )
-    except subprocess.TimeoutExpired:
-        return ""
-    lines = [line for line in process.stdout.splitlines() if "RESULT" in line]
-    if process.returncode != 0 or not lines:
-        return ""
-    _, status, ms = lines[-1].split()
+    process = subprocess.Popen(
+        [exe, directory, *options],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+    )
+    # A system prints TIMED after its timed calls, and then copies C to the
+    # host and writes it. The limit is on the multiplications, not on the
+    # size of C.
+    limit = threading.Timer(timeout, process.kill)
+    limit.start()
+    result = None
+    for line in process.stdout:
+        if line.strip() == "TIMED":
+            limit.cancel()
+            limit = threading.Timer(WRITE_S, process.kill)
+            limit.start()
+        if "RESULT" in line:
+            result = line
+    code = process.wait()
+    limit.cancel()
+    if code == -signal.SIGKILL:
+        return "timeout"
+    if code != 0 or result is None:
+        return "crashed"
+    _, status, ms = result.split()
     if int(status) != 0 or not pathlib.Path(f"{directory}/C.bin").exists():
-        return ""
-    result = read_result(f"{directory}/C.bin", reference.shape)
-    if result is None or not same_result(result, reference):
-        return ""
+        return "error"
+    C = read_result(f"{directory}/C.bin", reference.shape, precision)
+    if C is None or not same_result(C, reference, precision):
+        return "wrong C"
     return float(ms)
 
 
@@ -163,6 +225,12 @@ def main():
         default=1_000_000_000,
         help="skip the matrices with more partial products than this",
     )
+    parser.add_argument(
+        "--timeout",
+        type=int,
+        default=SYSTEM_S,
+        help="seconds that a system has for the timed calls on one matrix",
+    )
     parser.add_argument("--csv", type=pathlib.Path, help="also write the rows here")
     parser.add_argument(
         "--harness",
@@ -173,16 +241,30 @@ def main():
     )
     parser.add_argument(
         "--systems",
-        default=",".join(SYSTEMS),
-        help="comma separated systems to time",
+        default=",".join(COMPARISON),
+        help="comma separated systems to time, of " + ", ".join(SYSTEMS),
+    )
+    parser.add_argument(
+        "--precisions",
+        default=",".join(PRECISIONS),
+        help="comma separated precisions, f32 and f64: a matrix has one row "
+        "per precision, with the systems that have the precision",
     )
     args = parser.parse_args()
+    precisions = args.precisions.split(",")
+    # The command of each system in each precision that it has
     systems = {}
     for name in args.systems.split(","):
-        exe, *options = SYSTEMS[name].split()
+        command, has = SYSTEMS[name]
+        exe, *options = command.split()
         if not (args.harness / exe).exists():
             parser.error(f"{args.harness / exe} is missing, see benchmarks/README.md")
-        systems[name] = shlex.join([str(args.harness / exe), *options])
+        systems[name] = {}
+        for precision in has:
+            flag = ["--precision", precision] if len(has) > 1 else []
+            systems[name][precision] = shlex.join(
+                [str(args.harness / exe), *options, *flag]
+            )
 
     if args.matrices is not None:
         names = args.matrices.split(",")
@@ -193,7 +275,7 @@ def main():
     with contextlib.ExitStack() as stack:
         writer = None
         if args.csv is not None:
-            fields = ["matrix", "kind", "m", "nnz", "products", "c_nnz"]
+            fields = ["matrix", "kind", "precision", "m", "nnz", "products", "c_nnz"]
             fields += [f"{name}_ms" for name in systems]
             # Line buffered, so a crash keeps the finished rows
             csv_file = stack.enter_context(open(args.csv, "w", newline="", buffering=1))
@@ -207,39 +289,54 @@ def main():
             if products > args.max_products:
                 print(f"{name}: skipped, {products} products", flush=True)
                 continue
-            # In double precision, so that the rounding is that of the system
-            reference = scipy.sparse.csr_array(A.astype(np.float64) @ A)
-            # The systems compute in single precision
+            # The systems read the values of A in single precision. The
+            # reference is in double precision, so that the rounding is that
+            # of the system.
+            A = A.astype(np.float32).astype(np.float64)
+            reference = scipy.sparse.csr_array(A @ A)
             largest = np.abs(reference.data).max(initial=0)
             if largest > np.finfo(np.float32).max:
                 print(f"{name}: skipped, C overflows single precision", flush=True)
                 continue
-            row = {
-                "matrix": name,
-                "kind": matrix_kind(path),
-                "m": A.shape[0],
-                "nnz": A.nnz,
-                "products": products,
-                "c_nnz": reference.nnz,
-            }
 
             with tempfile.TemporaryDirectory() as directory:
                 write_matrix(f"{directory}/A.bin", A)
                 os.link(f"{directory}/A.bin", f"{directory}/B.bin")
-                for system, command in systems.items():
-                    row[f"{system}_ms"] = run_system(command, directory, reference)
-
-            cells = []
-            for system in systems:
-                ms = row[f"{system}_ms"]
-                cells.append(f"{system} {ms:.3f}" if ms != "" else f"{system} failed")
-            print(
-                f"{name}: m {row['m']}, nnz {row['nnz']}, products {products}, "
-                f"nnz(C) {row['c_nnz']}: " + ", ".join(cells),
-                flush=True,
-            )
-            if writer is not None:
-                writer.writerow(row)
+                for precision in precisions:
+                    row = {
+                        "matrix": name,
+                        "kind": matrix_kind(path),
+                        "precision": precision,
+                        "m": A.shape[0],
+                        "nnz": A.nnz,
+                        "products": products,
+                        "c_nnz": reference.nnz,
+                    }
+                    cells = []
+                    for system, commands in systems.items():
+                        row[f"{system}_ms"] = ""
+                        if precision not in commands:
+                            continue
+                        ms = run_system(
+                            commands[precision],
+                            directory,
+                            reference,
+                            precision,
+                            args.timeout,
+                        )
+                        if isinstance(ms, float):
+                            row[f"{system}_ms"] = ms
+                            cells.append(f"{system} {ms:.3f}")
+                        else:
+                            cells.append(f"{system} failed ({ms})")
+                    print(
+                        f"{name}, {precision}: m {row['m']}, nnz {row['nnz']}, "
+                        f"products {products}, nnz(C) {row['c_nnz']}: "
+                        + ", ".join(cells),
+                        flush=True,
+                    )
+                    if writer is not None:
+                        writer.writerow(row)
 
 
 if __name__ == "__main__":

@@ -25,44 +25,49 @@ __host__ __device__ inline int32_t num_product_blocks(int32_t n) {
 // A run is the products of a thread block with the same key. This is the
 // number of runs that start in a range of products, and the sum of the last
 // run in the range.
+template <typename Val>
 struct RunScan {
     int32_t count;
-    float sum;
+    Val sum;
 };
 
 // The runs of the range a followed by the range b
 struct AddRuns {
-    __device__ RunScan operator()(const RunScan& a, const RunScan& b) const {
+    template <typename Val>
+    __device__ RunScan<Val> operator()(const RunScan<Val>& a,
+                                       const RunScan<Val>& b) const {
         return {a.count + b.count, b.count > 0 ? b.sum : a.sum + b.sum};
     }
 };
 
 // The sorts of the products of a thread block by their keys, which have
-// key_bits bits. A thread has ROUNDS products, and ROUNDS consecutive
-// products of the sorted order afterwards.
+// key_bits bits and values of type ValT. A thread has ROUNDS products, and
+// ROUNDS consecutive products of the sorted order afterwards.
 
 // A merge sort, which compares the keys
-template <typename KeyT>
+template <typename KeyT, typename ValT>
 struct MergeSort {
     using Key = KeyT;
-    using Cub = cub::BlockMergeSort<Key, REDUCE_THREADS, ROUNDS, float>;
+    using Val = ValT;
+    using Cub = cub::BlockMergeSort<Key, REDUCE_THREADS, ROUNDS, Val>;
     using TempStorage = typename Cub::TempStorage;
 
     __device__ static void sort(TempStorage& temp, Key (&keys)[ROUNDS],
-                                float (&values)[ROUNDS], int key_bits) {
+                                Val (&values)[ROUNDS], int key_bits) {
         Cub(temp).Sort(keys, values, cuda::std::less<>{});
     }
 };
 
 // A radix sort, with one pass per 4 bits of a key
-template <typename KeyT>
+template <typename KeyT, typename ValT>
 struct RadixSort {
     using Key = KeyT;
-    using Cub = cub::BlockRadixSort<Key, REDUCE_THREADS, ROUNDS, float>;
+    using Val = ValT;
+    using Cub = cub::BlockRadixSort<Key, REDUCE_THREADS, ROUNDS, Val>;
     using TempStorage = typename Cub::TempStorage;
 
     __device__ static void sort(TempStorage& temp, Key (&keys)[ROUNDS],
-                                float (&values)[ROUNDS], int key_bits) {
+                                Val (&values)[ROUNDS], int key_bits) {
         Cub(temp).Sort(keys, values, 0, key_bits);
     }
 };

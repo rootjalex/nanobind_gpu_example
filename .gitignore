@@ -11,3 +11,6 @@ metal-cpp/
 uv.lock
 
 benchmarks/results/
+
+# Downloaded by the benchmark harness build
+third_party/cuda-12.9/

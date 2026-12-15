@@ -52,10 +52,10 @@ struct AddOpenCounts {
 };
 
 // The shared memory of hash_block, for a thread block of Threads threads
-template <typename Key, int32_t Threads>
+template <typename Key, typename Val, int32_t Threads>
 struct HashBlock {
     using Scan = cub::BlockScan<OpenCounts, Threads>;
-    Table<Key> table;
+    Table<Key, Val> table;
     typename Scan::TempStorage scan;
 };
 
@@ -85,11 +85,12 @@ __device__ uint32_t slots_mask(int32_t w, int32_t begin, int32_t end) {
 // ranks where a row starts: the reduced products of the first row count for
 // the slots from the start of the block, and those of the last row for the
 // slots from first_end.
-template <typename Key, typename Col, int32_t Threads>
-__device__ void hash_block(HashBlock<Key, Threads>& shared, CSRMatrix A,
-                           CSRMatrix B, const int32_t* T, int32_t n,
+template <typename Key, typename Col, int32_t Threads, typename Val>
+__device__ void hash_block(HashBlock<Key, Val, Threads>& shared,
+                           CSRMatrix<Val> A, CSRMatrix<Val> B,
+                           const int32_t* T, int32_t n,
                            int col_bits, int32_t b, int32_t first_end,
-                           Reduced<Col> out) {
+                           Reduced<Col, Val> out) {
     const int32_t rounds = BLOCK_PRODUCTS / Threads;
     const int32_t block_begin = b * BLOCK_PRODUCTS;
     shared.table.clear();
@@ -112,7 +113,7 @@ __device__ void hash_block(HashBlock<Key, Threads>& shared, CSRMatrix A,
         }
         jp = round == 0 ? find_offset(T, A.nnz, t)
                         : find_offset(T, A.nnz, last_jp, t);
-        const Product product = get_product(A, B, T, jp, t);
+        const Product<Val> product = get_product(A, B, T, jp, t);
         const Key row = t - block_begin < first_end ? 0 : 1;
         shared.table.add(row << col_bits | product.k, product.v);
     }
@@ -132,7 +133,7 @@ __device__ void hash_block(HashBlock<Key, Threads>& shared, CSRMatrix A,
     }
     OpenCounts before;
     OpenCounts total;
-    typename HashBlock<Key, Threads>::Scan(shared.scan)
+    typename HashBlock<Key, Val, Threads>::Scan(shared.scan)
         .ExclusiveScan(count, before, OpenCounts{0, 0}, AddOpenCounts{}, total);
 
     // Write the reduced products of the first row, then those of the last
@@ -165,13 +166,16 @@ __device__ void hash_block(HashBlock<Key, Threads>& shared, CSRMatrix A,
 // block has REDUCE_THREADS threads, and the shared memory of the larger of
 // the two kinds.
 template <typename Sort, typename Key, typename Col, bool NarrowKeys>
-__global__ void adaptive_kernel(CSRMatrix A, CSRMatrix B, const int32_t* T,
-                                const int32_t* R, int32_t n, int col_bits,
-                                int key_bits, const int32_t* first_ends,
-                                Reduced<Col> out) {
+__global__ void adaptive_kernel(CSRMatrix<typename Sort::Val> A,
+                                CSRMatrix<typename Sort::Val> B,
+                                const int32_t* T, const int32_t* R, int32_t n,
+                                int col_bits, int key_bits,
+                                const int32_t* first_ends,
+                                Reduced<Col, typename Sort::Val> out) {
+    using Val = typename Sort::Val;
     __shared__ union {
         SortBlock<Sort, Col> sort;
-        HashBlock<Key, REDUCE_THREADS> hash;
+        HashBlock<Key, Val, REDUCE_THREADS> hash;
     } shared;
     const int32_t first_end = first_ends[blockIdx.x];
     if (first_end == SORTS) {
@@ -185,12 +189,12 @@ __global__ void adaptive_kernel(CSRMatrix A, CSRMatrix B, const int32_t* T,
 
 // The thread blocks that hash, see decide_kernel. The kernel has a thread
 // block per thread block of products, and the ones that sort return.
-template <typename Key, typename Col>
-__global__ void hash_blocks_kernel(CSRMatrix A, CSRMatrix B, const int32_t* T,
-                                   int32_t n, int col_bits,
+template <typename Key, typename Col, typename Val>
+__global__ void hash_blocks_kernel(CSRMatrix<Val> A, CSRMatrix<Val> B,
+                                   const int32_t* T, int32_t n, int col_bits,
                                    const int32_t* first_ends,
-                                   Reduced<Col> out) {
-    __shared__ HashBlock<Key, HASH_THREADS> shared;
+                                   Reduced<Col, Val> out) {
+    __shared__ HashBlock<Key, Val, HASH_THREADS> shared;
     const int32_t first_end = first_ends[blockIdx.x];
     if (first_end != SORTS) {
         hash_block<Key, Col, HASH_THREADS>(shared, A, B, T, n, col_bits,
@@ -200,10 +204,12 @@ __global__ void hash_blocks_kernel(CSRMatrix A, CSRMatrix B, const int32_t* T,
 
 // The thread blocks that sort, as hash_blocks_kernel
 template <typename Sort, typename Col, bool NarrowKeys>
-__global__ void sort_blocks_kernel(CSRMatrix A, CSRMatrix B, const int32_t* T,
-                                   const int32_t* R, int32_t n, int col_bits,
-                                   int key_bits, const int32_t* first_ends,
-                                   Reduced<Col> out) {
+__global__ void sort_blocks_kernel(CSRMatrix<typename Sort::Val> A,
+                                   CSRMatrix<typename Sort::Val> B,
+                                   const int32_t* T, const int32_t* R,
+                                   int32_t n, int col_bits, int key_bits,
+                                   const int32_t* first_ends,
+                                   Reduced<Col, typename Sort::Val> out) {
     __shared__ SortBlock<Sort, Col> shared;
     if (first_ends[blockIdx.x] == SORTS) {
         sort_block<Sort, Col, NarrowKeys>(shared, A, B, T, R, n, col_bits,
@@ -216,11 +222,14 @@ __global__ void sort_blocks_kernel(CSRMatrix A, CSRMatrix B, const int32_t* T,
 // hash_block, and Col is the type of the columns of the reduced products.
 template <typename Sort, typename Key, typename Col, bool Merged,
           bool NarrowKeys>
-CSRMatrixOut adaptive_esc(const CSRMatrix& A, const CSRMatrix& B,
-                          const int32_t* T, int32_t n, int col_bits,
-                          int key_bits) {
-    return reduce_esc<Col>(
-        A, T, n, [&](const int32_t* R, int32_t n_blocks, Reduced<Col> out) {
+CSRMatrixOut<typename Sort::Val> adaptive_esc(
+    const CSRMatrix<typename Sort::Val>& A,
+    const CSRMatrix<typename Sort::Val>& B, const int32_t* T, int32_t n,
+    int col_bits, int key_bits) {
+    using Val = typename Sort::Val;
+    return reduce_esc<Col, false>(
+        A, T, n,
+        [&](const int32_t* R, int32_t n_blocks, Reduced<Col, Val> out) {
             Buffer<int32_t> first_ends(n_blocks);
             decide_kernel<<<num_blocks(n_blocks), BLOCK_SIZE, 0,
                             DEFAULT_STREAM>>>(R, A.m, n, first_ends.ptr);
@@ -230,7 +239,7 @@ CSRMatrixOut adaptive_esc(const CSRMatrix& A, const CSRMatrix& B,
                     <<<n_blocks, REDUCE_THREADS, 0, DEFAULT_STREAM>>>(
                         A, B, T, R, n, col_bits, key_bits, first_ends.ptr, out);
             } else {
-                hash_blocks_kernel<Key, Col>
+                hash_blocks_kernel<Key, Col, Val>
                     <<<n_blocks, HASH_THREADS, 0, DEFAULT_STREAM>>>(
                         A, B, T, n, col_bits, first_ends.ptr, out);
                 CHECK_CUDA(cudaGetLastError());
@@ -244,12 +253,13 @@ CSRMatrixOut adaptive_esc(const CSRMatrix& A, const CSRMatrix& B,
 
 }  // namespace
 
-template <bool Merged, bool NarrowKeys>
-CSRMatrixOut spgemm_adaptive_esc(const CSRMatrix& A, const CSRMatrix& B) {
+template <typename Val, bool Merged, bool NarrowKeys>
+CSRMatrixOut<Val> spgemm_adaptive_esc(const CSRMatrix<Val>& A,
+                                      const CSRMatrix<Val>& B) {
     Buffer<int32_t> T(A.nnz + 1);
     const int32_t n = partition(A, B, T.ptr);
     if (n == 0) {
-        return no_products(A.m);
+        return no_products<Val>(A.m);
     }
     // Product indices are int32_t
     if (n > INT32_MAX - BLOCK_PRODUCTS) {
@@ -265,30 +275,41 @@ CSRMatrixOut spgemm_adaptive_esc(const CSRMatrix& A, const CSRMatrix& B) {
     const int key_bits = index_bits(BLOCK_PRODUCTS) + col_bits;
     const int table_bits = 1 + col_bits;
     if (table_bits < 16) {
-        return adaptive_esc<RadixSort<uint32_t>, uint16_t, uint16_t, Merged,
-                            NarrowKeys>(A, B, T.ptr, n, col_bits, key_bits);
+        return adaptive_esc<RadixSort<uint32_t, Val>, uint16_t, uint16_t,
+                            Merged, NarrowKeys>(A, B, T.ptr, n, col_bits,
+                                                key_bits);
     }
     if (NarrowKeys && fits_uint16(B.n)) {
-        return adaptive_esc<RadixSort<uint32_t>, uint32_t, uint16_t, Merged,
-                            NarrowKeys>(A, B, T.ptr, n, col_bits, key_bits);
+        return adaptive_esc<RadixSort<uint32_t, Val>, uint32_t, uint16_t,
+                            Merged, NarrowKeys>(A, B, T.ptr, n, col_bits,
+                                                key_bits);
     }
     if (key_bits <= 32) {
-        return adaptive_esc<RadixSort<uint32_t>, uint32_t, int32_t, Merged,
+        return adaptive_esc<RadixSort<uint32_t, Val>, uint32_t, int32_t, Merged,
                             NarrowKeys>(A, B, T.ptr, n, col_bits, key_bits);
     }
     if (table_bits < 32) {
-        return adaptive_esc<RadixSort<uint64_t>, uint32_t, int32_t, Merged,
+        return adaptive_esc<RadixSort<uint64_t, Val>, uint32_t, int32_t, Merged,
                             NarrowKeys>(A, B, T.ptr, n, col_bits, key_bits);
     }
-    return adaptive_esc<RadixSort<uint64_t>, unsigned long long, int32_t,
+    return adaptive_esc<RadixSort<uint64_t, Val>, unsigned long long, int32_t,
                         Merged, NarrowKeys>(A, B, T.ptr, n, col_bits, key_bits);
 }
 
-template CSRMatrixOut spgemm_adaptive_esc<true, true>(const CSRMatrix&,
-                                                      const CSRMatrix&);
-template CSRMatrixOut spgemm_adaptive_esc<true, false>(const CSRMatrix&,
-                                                       const CSRMatrix&);
-template CSRMatrixOut spgemm_adaptive_esc<false, true>(const CSRMatrix&,
-                                                       const CSRMatrix&);
-template CSRMatrixOut spgemm_adaptive_esc<false, false>(const CSRMatrix&,
-                                                        const CSRMatrix&);
+// The variants for float and for double
+template CSRMatrixOut<float> spgemm_adaptive_esc<float, true, true>(
+    const CSRMatrix<float>&, const CSRMatrix<float>&);
+template CSRMatrixOut<float> spgemm_adaptive_esc<float, true, false>(
+    const CSRMatrix<float>&, const CSRMatrix<float>&);
+template CSRMatrixOut<float> spgemm_adaptive_esc<float, false, true>(
+    const CSRMatrix<float>&, const CSRMatrix<float>&);
+template CSRMatrixOut<float> spgemm_adaptive_esc<float, false, false>(
+    const CSRMatrix<float>&, const CSRMatrix<float>&);
+template CSRMatrixOut<double> spgemm_adaptive_esc<double, true, true>(
+    const CSRMatrix<double>&, const CSRMatrix<double>&);
+template CSRMatrixOut<double> spgemm_adaptive_esc<double, true, false>(
+    const CSRMatrix<double>&, const CSRMatrix<double>&);
+template CSRMatrixOut<double> spgemm_adaptive_esc<double, false, true>(
+    const CSRMatrix<double>&, const CSRMatrix<double>&);
+template CSRMatrixOut<double> spgemm_adaptive_esc<double, false, false>(
+    const CSRMatrix<double>&, const CSRMatrix<double>&);

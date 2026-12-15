@@ -9,12 +9,14 @@
 // The steps of ESC after the expansion. They work on n products in row order:
 // the products of row i are [R[i], R[i + 1]), and R has m + 1 entries. Col is
 // the type of the columns of the products, int32_t or a narrower unsigned
-// integer that the columns fit in.
+// integer that the columns fit in. Val is the type of the values, float or
+// double.
 
 namespace spgemm {
 
 // C for an A B without products
-inline CSRMatrixOut no_products(int32_t m) {
+template <typename Val>
+CSRMatrixOut<Val> no_products(int32_t m) {
     Buffer<int32_t> C_pos(m + 1);
     CHECK_CUDA(cudaMemsetAsync(C_pos.ptr, 0, (m + 1) * sizeof(int32_t),
                                DEFAULT_STREAM));
@@ -23,15 +25,15 @@ inline CSRMatrixOut no_products(int32_t m) {
 
 // Sorts the products of each row by column. cols and vals hold the sorted
 // products afterwards.
-template <typename Col>
-void sort_rows(Buffer<Col>& cols, Buffer<float>& vals, int32_t n, int32_t m,
+template <typename Col, typename Val>
+void sort_rows(Buffer<Col>& cols, Buffer<Val>& vals, int32_t n, int32_t m,
                const int32_t* R) {
     // The sort needs a second pair of buffers, and leaves the sorted
     // products in either pair
     Buffer<Col> cols_alt(n);
-    Buffer<float> vals_alt(n);
+    Buffer<Val> vals_alt(n);
     cub::DoubleBuffer<Col> d_cols(cols.ptr, cols_alt.ptr);
-    cub::DoubleBuffer<float> d_vals(vals.ptr, vals_alt.ptr);
+    cub::DoubleBuffer<Val> d_vals(vals.ptr, vals_alt.ptr);
     run_cub([&](void* temp, size_t& bytes) {
         return cub::DeviceSegmentedSort::SortPairs(
             temp, bytes, d_cols, d_vals, n, m, R, R + 1, DEFAULT_STREAM);
@@ -97,10 +99,10 @@ int32_t count_sorted(const int32_t* R, int32_t m, const Col* cols, int32_t n,
 // Place says where the nonzeros go. The nonzero of product t, which is the
 // o-th nonzero, is written to entry place(i, o) of crd and val, where i is
 // place.row(t), or place.row(from, t) for a `from` that is the row of an
-// earlier product.
-template <typename Col, typename Place>
-__global__ void emit_kernel(Ranks ranks, const Col* cols, const float* vals,
-                            int32_t n, Place place, int32_t* crd, float* val) {
+// earlier product. Its column is place.col(cols[t]).
+template <typename Col, typename Val, typename Place>
+__global__ void emit_kernel(Ranks ranks, const Col* cols, const Val* vals,
+                            int32_t n, Place place, int32_t* crd, Val* val) {
     const int32_t thread = blockIdx.x * blockDim.x + threadIdx.x;
     const int32_t lane = thread % warpSize;
     const int32_t warp_begin = (thread - lane) * ROUNDS;
@@ -121,9 +123,9 @@ __global__ void emit_kernel(Ranks ranks, const Col* cols, const float* vals,
         // Sum of the products of the same nonzero in the lanes up to this
         // one. After the step with distance d, sum covers the 2 d lanes up
         // to this one.
-        float sum = t < n ? vals[t] : 0;
+        Val sum = t < n ? vals[t] : 0;
         for (int32_t d = 1; d < warpSize; d *= 2) {
-            const float before = __shfl_up_sync(0xffffffff, sum, d);
+            const Val before = __shfl_up_sync(0xffffffff, sum, d);
             if (lane >= d) {
                 // The product d lanes before is of the same nonzero if no
                 // nonzero starts after it
@@ -144,7 +146,7 @@ __global__ void emit_kernel(Ranks ranks, const Col* cols, const float* vals,
         // to search from
         i = round == 0 ? place.row(t) : place.row(last_i, t);
         const int32_t o = place(i, ranks.before(t + 1) - 1);
-        crd[o] = cols[t];
+        crd[o] = place.col(cols[t]);
         // Only a nonzero with products in other warps needs an atomic add
         const bool starts_here = (heads & ((2u << lane) - 1)) != 0;
         const bool ends_here =
@@ -163,6 +165,10 @@ struct InOrder {
     __device__ int32_t row(int32_t t) const { return 0; }
     __device__ int32_t row(int32_t from, int32_t t) const { return 0; }
     __device__ int32_t operator()(int32_t i, int32_t o) const { return o; }
+    template <typename Col>
+    __device__ int32_t col(Col col) const {
+        return col;
+    }
 };
 
 // Thread i writes the number of nonzeros before the first product of row i
@@ -174,26 +180,23 @@ __global__ inline void row_offsets_kernel(const int32_t* R, Ranks ranks,
     }
 }
 
-// Sort and compress: C from the n products. cols and vals hold the sorted
-// products afterwards.
-template <typename Col>
-CSRMatrixOut sort_compress(Buffer<Col>& cols, Buffer<float>& vals, int32_t n,
-                           int32_t m, const int32_t* R) {
-    // Sort the columns of each row
-    sort_rows(cols, vals, n, m, R);
-
-    // Compress: add the products with the same row and column
+// Compress: C from the n products, with the products of each row sorted by
+// cols, by adding the products with the same row and column. place is
+// InOrder, or as InOrder with another col.
+template <typename Col, typename Val, typename Place>
+CSRMatrixOut<Val> compress_sorted(const Col* cols, const Val* vals, int32_t n,
+                                  int32_t m, const int32_t* R, Place place) {
     Buffer<uint32_t> masks(num_warps(n) + 1);
     Buffer<int32_t> offsets(num_warps(n) + 1);
     const Ranks ranks{masks.ptr, offsets.ptr};
-    const int32_t nnz = count_sorted(R, m, cols.ptr, n, masks.ptr, offsets.ptr);
+    const int32_t nnz = count_sorted(R, m, cols, n, masks.ptr, offsets.ptr);
     Buffer<int32_t> C_crd(nnz);
-    Buffer<float> C_val(nnz);
+    Buffer<Val> C_val(nnz);
     CHECK_CUDA(
-        cudaMemsetAsync(C_val.ptr, 0, nnz * sizeof(float), DEFAULT_STREAM));
-    emit_kernel<Col, InOrder>
+        cudaMemsetAsync(C_val.ptr, 0, nnz * sizeof(Val), DEFAULT_STREAM));
+    emit_kernel<Col, Val, Place>
         <<<num_round_blocks(n), BLOCK_SIZE, 0, DEFAULT_STREAM>>>(
-            ranks, cols.ptr, vals.ptr, n, InOrder{}, C_crd.ptr, C_val.ptr);
+            ranks, cols, vals, n, place, C_crd.ptr, C_val.ptr);
     CHECK_CUDA(cudaGetLastError());
 
     // The offset of a row is the number of nonzeros before its first product
@@ -203,6 +206,16 @@ CSRMatrixOut sort_compress(Buffer<Col>& cols, Buffer<float>& vals, int32_t n,
     CHECK_CUDA(cudaGetLastError());
 
     return {C_pos.release(), C_crd.release(), C_val.release(), nnz};
+}
+
+// Sort and compress: C from the n products. cols and vals hold the sorted
+// products afterwards.
+template <typename Col, typename Val>
+CSRMatrixOut<Val> sort_compress(Buffer<Col>& cols, Buffer<Val>& vals,
+                                int32_t n, int32_t m, const int32_t* R) {
+    // Sort the columns of each row
+    sort_rows(cols, vals, n, m, R);
+    return compress_sorted(cols.ptr, vals.ptr, n, m, R, InOrder{});
 }
 
 }  // namespace spgemm

@@ -21,11 +21,11 @@ const int32_t TABLE_SLOTS = BLOCK_PRODUCTS + BLOCK_PRODUCTS / 2;
 // Key is an unsigned integer that atomicCAS takes, with more bits than a
 // key: uint16_t, uint32_t or unsigned long long. The keys and the sums are
 // two arrays, so that a slot has no padding between them.
-template <typename Key>
+template <typename Key, typename Val>
 struct Table {
     // A slot holds a key + 1, so a zeroed table is empty
     Key keys[TABLE_SLOTS];
-    float sums[TABLE_SLOTS];
+    Val sums[TABLE_SLOTS];
 
     // Empties the slots of this thread. The threads of the block empty the
     // table, and the table can be added to after a barrier.
@@ -38,7 +38,7 @@ struct Table {
     }
 
     // Adds v to the sum of `key`, and returns whether the key is new
-    __device__ bool add(Key key, float v) {
+    __device__ bool add(Key key, Val v) {
         using Hash = cuda::hash<Key, cuda::hash_algorithm::xxhash_32>;
         const Key held = key + 1;
         bool is_new = false;
